@@ -1,18 +1,53 @@
 import { create } from "zustand";
 import * as Crypto from "expo-crypto";
-import { eq, ne } from "drizzle-orm";
-import { db } from "../db/client";
-import { tasks, type Task, type NewTask, type SubtaskItem } from "../db/schema";
+import { auth, db } from "../lib/firebase";
+import { collection, doc, getDocs, setDoc, deleteDoc, onSnapshot, Unsubscribe } from "firebase/firestore";
+import type { Task, NewTask, SubtaskItem } from "../db/schema";
 import { scheduleReminder, cancelReminder, sendImmediateNotification } from "../lib/notifications";
 import { getNextOccurrence, isValidRecurrenceRule } from "../lib/recurrence";
 import { recordLaneActivity } from "../lib/streak";
 import type { Lane } from "../theme/tokens";
+import { readLocal, syncToCloud, writeLocal, sanitizeForCloud } from "../lib/localData";
+import { getLegacyTasks } from "../lib/legacyMigration";
+
+const TASKS_KEY = "tasks";
+let taskUnsubscribe: Unsubscribe | null = null;
+
+const sortTasks = (tasks: Task[]) =>
+  (Array.isArray(tasks) ? tasks : [])
+    .filter((t) => t && typeof t === "object" && Boolean(t.id))
+    .sort((a, b) => {
+      const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+      return (isNaN(timeB) ? 0 : timeB) - (isNaN(timeA) ? 0 : timeA);
+    });
+
+const mergeTasks = (local: Task[] = [], cloud: Task[] = []) => {
+  const safeLocal = Array.isArray(local) ? local.filter((t) => t && Boolean(t.id)) : [];
+  const safeCloud = Array.isArray(cloud) ? cloud.filter((t) => t && Boolean(t.id)) : [];
+
+  const tasksMap = new Map(safeLocal.map((task) => [task.id, task]));
+  safeCloud.forEach((task) => {
+    const saved = tasksMap.get(task.id);
+    const cloudTime = task.updatedAt ? new Date(task.updatedAt).getTime() : 0;
+    const savedTime = saved?.updatedAt ? new Date(saved.updatedAt).getTime() : 0;
+    if (!saved || cloudTime >= savedTime) {
+      tasksMap.set(task.id, task);
+    }
+  });
+  return sortTasks([...tasksMap.values()]);
+};
+
+function notifyDesktopSticky() {
+  if (typeof window !== "undefined" && (window as any).electronDesktop?.broadcastTasksUpdated) {
+    (window as any).electronDesktop.broadcastTasksUpdated();
+  }
+}
 
 interface TaskState {
   tasks: Task[];
   isLoading: boolean;
 
-  // Actions
   hydrate: () => Promise<void>;
   addTask: (
     title: string,
@@ -34,12 +69,10 @@ interface TaskState {
   deleteTask: (id: string) => Promise<void>;
   checkOverdueCommitments: () => Promise<void>;
 
-  // Subtask management
   addSubtask: (taskId: string, subtaskTitle: string) => Promise<void>;
   toggleSubtask: (taskId: string, subtaskId: string) => Promise<void>;
   deleteSubtask: (taskId: string, subtaskId: string) => Promise<void>;
 
-  // Queries
   getTodayTasks: () => Task[];
   getOverdueTasks: () => Task[];
   getInboxTasks: () => Task[];
@@ -65,11 +98,67 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   isLoading: true,
 
   hydrate: async () => {
+    let localTasks = await readLocal<Task[]>(TASKS_KEY, []);
+    if (localTasks.length === 0) {
+      const legacyTasks = await getLegacyTasks();
+      if (legacyTasks.length > 0) {
+        localTasks = legacyTasks;
+        await writeLocal(TASKS_KEY, localTasks);
+      }
+    }
+    set({ tasks: sortTasks(localTasks), isLoading: false });
+
     try {
-      const allTasks = await db.select().from(tasks);
-      set({ tasks: allTasks, isLoading: false });
+      const user = auth.currentUser;
+      if (!user) return;
+      const tasksRef = collection(db, 'users', user.uid, 'tasks');
+      
+      // Upload all local tasks to Firestore
+      localTasks.forEach((task) => {
+        if (task && task.id) {
+          syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', task.id), sanitizeForCloud(task), { merge: true }), "sync task to cloud");
+        }
+      });
+
+      // Initial cloud fetch & merge
+      const cloudSnapshot = await Promise.race([
+        getDocs(tasksRef),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+      ]).catch((err) => {
+        console.warn("Cloud tasks sync warning:", err);
+        return null;
+      });
+
+      if (cloudSnapshot && 'docs' in cloudSnapshot) {
+        const cloudTasks = cloudSnapshot.docs.map((d) => d.data() as Task);
+        const tasks = mergeTasks(get().tasks, cloudTasks);
+        set({ tasks });
+        await writeLocal(TASKS_KEY, tasks);
+
+        // Upload any merged tasks back to Firestore
+        tasks.forEach((task) => {
+          if (task && task.id) {
+            syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', task.id), sanitizeForCloud(task), { merge: true }), "sync merged task");
+          }
+        });
+      }
+
+      // Setup real-time cloud listener
+      if (taskUnsubscribe) {
+        taskUnsubscribe();
+        taskUnsubscribe = null;
+      }
+
+      taskUnsubscribe = onSnapshot(tasksRef, async (snapshot) => {
+        const cloudTasks = snapshot.docs.map((d) => d.data() as Task);
+        const tasks = mergeTasks(get().tasks, cloudTasks);
+        set({ tasks, isLoading: false });
+        await writeLocal(TASKS_KEY, tasks);
+      }, (err) => {
+        console.warn("Real-time task sync warning:", err);
+      });
     } catch (e) {
-      console.error("Failed to hydrate tasks:", e);
+      console.error("Failed to hydrate tasks from Firestore:", e);
       set({ isLoading: false });
     }
   },
@@ -94,70 +183,63 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       completedAt: null,
     };
 
-    await db.insert(tasks).values(newTask);
-
-    if (newTask.remindAt) {
-      await scheduleReminder(
-        newTask.id!,
-        newTask.title,
-        new Date(newTask.remindAt)
-      );
+    const user = auth.currentUser;
+    if (user) {
+      syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', newTask.id as string), sanitizeForCloud(newTask)), "task save");
     }
 
     const task = newTask as Task;
-    set((state) => ({ tasks: [task, ...state.tasks] }));
+    const tasks = [task, ...get().tasks];
+    set({ tasks });
+    await writeLocal(TASKS_KEY, tasks);
+    notifyDesktopSticky();
+
+    if (newTask.remindAt) {
+      void scheduleReminder(newTask.id!, newTask.title, new Date(newTask.remindAt))
+        .catch((error) => console.warn("Failed to schedule reminder:", error));
+    }
     return task;
   },
 
   updateTask: async (id, patch) => {
     const now = new Date().toISOString();
-    await db
-      .update(tasks)
-      .set({ ...patch, updatedAt: now })
-      .where(eq(tasks.id, id));
+    const fullPatch = { ...patch, updatedAt: now };
+
+    const user = auth.currentUser;
+    if (user) {
+      syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', id), fullPatch, { merge: true }), "task update");
+    }
+
+    const tasks = get().tasks.map((t) => t.id === id ? { ...t, ...fullPatch } : t);
+    set({ tasks });
+    await writeLocal(TASKS_KEY, tasks);
+    notifyDesktopSticky();
 
     if (patch.remindAt !== undefined) {
       if (patch.remindAt) {
-        const task = get().tasks.find((t) => t.id === id);
-        await scheduleReminder(
-          id,
-          patch.title ?? task?.title ?? "Task reminder",
-          new Date(patch.remindAt)
-        );
+        const task = tasks.find((t) => t.id === id);
+        void scheduleReminder(id, patch.title ?? task?.title ?? "Task reminder", new Date(patch.remindAt))
+          .catch((error) => console.warn("Failed to schedule reminder:", error));
       } else {
-        await cancelReminder(id);
+        void cancelReminder(id).catch((error) => console.warn("Failed to cancel reminder:", error));
       }
     }
-
-    set((state) => ({
-      tasks: state.tasks.map((t) =>
-        t.id === id ? { ...t, ...patch, updatedAt: now } : t
-      ),
-    }));
   },
 
   completeTask: async (id) => {
     const now = new Date().toISOString();
     const task = get().tasks.find((t) => t.id === id);
+    const user = auth.currentUser;
 
-    await db
-      .update(tasks)
-      .set({ status: "done", completedAt: now, updatedAt: now })
-      .where(eq(tasks.id, id));
-
-    await cancelReminder(id);
-
-    if (task) {
-      sendImmediateNotification(
-        "🎉 Commitment Completed!",
-        `Great job! "${task.title}" was marked complete.`,
-        id
-      );
+    if (user) {
+      syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', id), {
+        status: "done",
+        completedAt: now,
+        updatedAt: now,
+      }, { merge: true }), "task completion");
     }
 
-    if (task?.lane) {
-      await recordLaneActivity(task.lane as Lane);
-    }
+    let nextReminder: { id: string; title: string; date: Date } | null = null;
 
     if (task && isValidRecurrenceRule(task.recurrenceRule)) {
       const nextDue = getNextOccurrence(
@@ -165,7 +247,6 @@ export const useTaskStore = create<TaskState>((set, get) => ({
         task.dueAt ? new Date(task.dueAt) : new Date()
       );
 
-      // Reset subtask completed state for recurring task
       const subtaskItems: SubtaskItem[] = JSON.parse(task.subtasks ?? "[]");
       const resetSubtasks = subtaskItems.map((s) => ({ ...s, completed: false }));
 
@@ -175,63 +256,83 @@ export const useTaskStore = create<TaskState>((set, get) => ({
         notes: task.notes,
         lane: task.lane,
         projectId: task.projectId,
-        status: "todo",
+        status: "todo" as const,
         priority: task.priority,
         subtasks: JSON.stringify(resetSubtasks),
         dueAt: nextDue.toISOString(),
         remindAt: task.remindAt ? nextDue.toISOString() : null,
         recurrenceRule: task.recurrenceRule,
+        githubRepo: task.githubRepo,
         createdAt: now,
         updatedAt: now,
         completedAt: null,
       };
 
-      await db.insert(tasks).values(nextTask);
-
-      if (nextTask.remindAt) {
-        await scheduleReminder(
-          nextTask.id!,
-          nextTask.title,
-          new Date(nextTask.remindAt)
-        );
+      if (user) {
+        syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', nextTask.id as string), nextTask), "recurring task save");
       }
 
-      set((state) => ({
-        tasks: [
+      if (nextTask.remindAt) {
+        nextReminder = { id: nextTask.id!, title: nextTask.title, date: new Date(nextTask.remindAt) };
+      }
+
+      const tasks = [
           nextTask as Task,
-          ...state.tasks.map((t) =>
+          ...get().tasks.map((t) =>
             t.id === id ? { ...t, status: "done" as const, completedAt: now, updatedAt: now } : t
           ),
-        ],
-      }));
+        ];
+      set({ tasks });
+      await writeLocal(TASKS_KEY, tasks);
     } else {
-      set((state) => ({
-        tasks: state.tasks.map((t) =>
+      const tasks = get().tasks.map((t) =>
           t.id === id ? { ...t, status: "done" as const, completedAt: now, updatedAt: now } : t
-        ),
-      }));
+        );
+      set({ tasks });
+      await writeLocal(TASKS_KEY, tasks);
+    }
+
+    void cancelReminder(id).catch((error) => console.warn("Failed to cancel reminder:", error));
+    notifyDesktopSticky();
+    if (nextReminder) {
+      void scheduleReminder(nextReminder.id, nextReminder.title, nextReminder.date)
+        .catch((error) => console.warn("Failed to schedule reminder:", error));
+    }
+    if (task) {
+      void sendImmediateNotification(
+        "🎉 Commitment Completed!",
+        `Great job! "${task.title}" was marked complete.`,
+        id
+      );
+    }
+    if (task?.lane) {
+      void recordLaneActivity(task.lane as Lane);
     }
   },
 
   markAsFailed: async (id) => {
     const now = new Date().toISOString();
-    await db
-      .update(tasks)
-      .set({ status: "failed", updatedAt: now })
-      .where(eq(tasks.id, id));
+    const user = auth.currentUser;
+    
+    if (user) {
+      syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', id), {
+        status: "failed",
+        updatedAt: now,
+      }, { merge: true }), "task failure update");
+    }
 
-    await cancelReminder(id);
-
-    set((state) => ({
-      tasks: state.tasks.map((t) =>
-        t.id === id ? { ...t, status: "failed", updatedAt: now } : t
-      ),
-    }));
+    const tasks = get().tasks.map((t) =>
+        t.id === id ? { ...t, status: "failed" as const, updatedAt: now } : t
+      );
+    set({ tasks });
+    await writeLocal(TASKS_KEY, tasks);
+    void cancelReminder(id).catch((error) => console.warn("Failed to cancel reminder:", error));
   },
 
   checkOverdueCommitments: async () => {
     const start = todayStart();
     const now = new Date().toISOString();
+    const user = auth.currentUser;
 
     const tasksToUpdate = get().tasks.filter((t) => {
       if (t.status === "done" || t.status === "failed") return false;
@@ -242,51 +343,55 @@ export const useTaskStore = create<TaskState>((set, get) => ({
 
     if (tasksToUpdate.length === 0) return;
 
-    for (const task of tasksToUpdate) {
-      if (task.lane === "daily" || task.lane === "work") {
-        await db
-          .update(tasks)
-          .set({ status: "failed", updatedAt: now })
-          .where(eq(tasks.id, task.id));
+    const overdueTasks = tasksToUpdate.filter((task) => task.lane === "daily" || task.lane === "work");
+    const updatedIds = new Set(overdueTasks.map((task) => task.id));
+    const rolloverTasks: Task[] = overdueTasks
+      .filter((task) => task.lane === "daily")
+      .map((task) => ({
+        ...task,
+        id: Crypto.randomUUID(),
+        status: "todo",
+        subtasks: JSON.stringify((JSON.parse(task.subtasks ?? "[]") as SubtaskItem[]).map((subtask) => ({ ...subtask, completed: false }))),
+        dueAt: null,
+        recurrenceRule: task.recurrenceRule || "daily",
+        createdAt: now,
+        updatedAt: now,
+        completedAt: null,
+      }));
 
-        // If it's a daily habit, spawn today's fresh active instance!
-        if (task.lane === "daily") {
-          const subtaskItems: SubtaskItem[] = JSON.parse(task.subtasks ?? "[]");
-          const resetSubtasks = subtaskItems.map((s) => ({ ...s, completed: false }));
-
-          const newTodayTask: NewTask = {
-            id: Crypto.randomUUID(),
-            title: task.title,
-            notes: task.notes,
-            lane: task.lane,
-            projectId: task.projectId,
-            status: "todo",
-            priority: task.priority,
-            subtasks: JSON.stringify(resetSubtasks),
-            dueAt: null,
-            remindAt: task.remindAt,
-            recurrenceRule: task.recurrenceRule || "daily",
-            createdAt: now,
-            updatedAt: now,
-            completedAt: null,
-          };
-
-          await db.insert(tasks).values(newTodayTask);
-        }
-      }
+    if (user) {
+      overdueTasks.forEach((task) => {
+        syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', task.id), {
+          status: "failed",
+          updatedAt: now,
+        }, { merge: true }), "overdue task update");
+      });
+      rolloverTasks.forEach((task) => {
+        syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', task.id), task), "daily task rollover");
+      });
     }
-
-    // Refresh state after midnight updates
-    const allTasks = await db.select().from(tasks);
-    set({ tasks: allTasks });
+    const tasks = [
+      ...rolloverTasks,
+      ...get().tasks.map((task) => updatedIds.has(task.id) && (task.lane === "daily" || task.lane === "work")
+        ? { ...task, status: "failed" as const, updatedAt: now }
+        : task),
+    ];
+    set({ tasks });
+    await writeLocal(TASKS_KEY, tasks);
+    notifyDesktopSticky();
   },
 
   deleteTask: async (id) => {
-    await db.delete(tasks).where(eq(tasks.id, id));
-    await cancelReminder(id);
-    set((state) => ({
-      tasks: state.tasks.filter((t) => t.id !== id),
-    }));
+    const user = auth.currentUser;
+    if (user) {
+      syncToCloud(deleteDoc(doc(db, 'users', user.uid, 'tasks', id)), "task delete");
+    }
+    
+    const tasks = get().tasks.filter((t) => t.id !== id);
+    set({ tasks });
+    await writeLocal(TASKS_KEY, tasks);
+    notifyDesktopSticky();
+    void cancelReminder(id).catch((error) => console.warn("Failed to cancel reminder:", error));
   },
 
   addSubtask: async (taskId, subtaskTitle) => {

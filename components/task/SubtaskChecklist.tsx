@@ -23,7 +23,8 @@ export default function SubtaskChecklist({
     setNewSubtaskTitle("");
   };
 
-  const completedCount = subtasks.filter((s) => s.completed).length;
+  const safeSubtasks = Array.isArray(subtasks) ? subtasks : [];
+  const completedCount = safeSubtasks.filter((s) => s?.completed).length;
 
   return (
     <View className="mt-3">
@@ -33,12 +34,12 @@ export default function SubtaskChecklist({
           className="text-xs font-semibold uppercase tracking-wider text-slate-500"
           style={{ fontFamily: "Inter_600SemiBold" }}
         >
-          Checklist / Subtasks ({completedCount}/{subtasks.length})
+          Checklist / Subtasks ({completedCount}/{safeSubtasks.length})
         </Text>
       </View>
 
       {/* Checklist items */}
-      {subtasks.map((item) => (
+      {safeSubtasks.map((item) => (
         <View
           key={item.id}
           className="mb-1.5 flex-row items-center justify-between rounded-xl border border-slate-200/60 bg-slate-50 px-3 py-2"

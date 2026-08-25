@@ -1,5 +1,5 @@
 /**
- * FocusTrack Design Tokens — Modern Light Theme First (Linear / Things 3 aesthetic)
+ * KeepMyTrack Design Tokens — Modern Light Theme First (Linear / Things 3 aesthetic)
  */
 
 export const colors = {

@@ -1,7 +1,7 @@
-import { db } from "../db/client";
-import { dailyCheckIns, tasks as tasksTable } from "../db/schema";
-import { eq } from "drizzle-orm";
+import { auth, db } from "./firebase";
+import { collection, doc, getDocs, getDoc, setDoc, updateDoc } from "firebase/firestore";
 import type { Lane } from "../theme/tokens";
+import type { Task } from "../db/schema";
 
 /**
  * Helper to get local date string YYYY-MM-DD
@@ -20,24 +20,22 @@ function getLocalDateStr(dateInput?: Date | string | null): string {
  */
 export async function recordLaneActivity(lane: Lane): Promise<void> {
   const today = getLocalDateStr();
+  const user = auth.currentUser;
+  if (!user) return;
 
   try {
-    const existing = await db
-      .select()
-      .from(dailyCheckIns)
-      .where(eq(dailyCheckIns.date, today));
+    const docRef = doc(db, 'users', user.uid, 'dailyCheckIns', today);
+    const snapshot = await getDoc(docRef);
 
-    if (existing.length > 0) {
-      const currentLanes: Lane[] = JSON.parse(existing[0].lanesTouched);
+    if (snapshot.exists()) {
+      const data = snapshot.data();
+      const currentLanes: Lane[] = data.lanesTouched ? JSON.parse(data.lanesTouched) : [];
       if (!currentLanes.includes(lane)) {
         currentLanes.push(lane);
-        await db
-          .update(dailyCheckIns)
-          .set({ lanesTouched: JSON.stringify(currentLanes) })
-          .where(eq(dailyCheckIns.date, today));
+        await updateDoc(docRef, { lanesTouched: JSON.stringify(currentLanes) });
       }
     } else {
-      await db.insert(dailyCheckIns).values({
+      await setDoc(docRef, {
         date: today,
         lanesTouched: JSON.stringify([lane]),
       });
@@ -52,9 +50,15 @@ export async function recordLaneActivity(lane: Lane): Promise<void> {
  * Uncompleted task days break the streak.
  */
 export async function getCurrentStreak(): Promise<number> {
+  const user = auth.currentUser;
+  if (!user) return 0;
+
   try {
-    const allTasks = await db.select().from(tasksTable);
-    const allCheckIns = await db.select().from(dailyCheckIns);
+    const tasksSnapshot = await getDocs(collection(db, 'users', user.uid, 'tasks'));
+    const allTasks = tasksSnapshot.docs.map(d => d.data() as Task);
+
+    const checkInsSnapshot = await getDocs(collection(db, 'users', user.uid, 'dailyCheckIns'));
+    const allCheckIns = checkInsSnapshot.docs.map(d => d.data() as { date: string; lanesTouched: string });
 
     let streak = 0;
     const today = new Date();
@@ -74,7 +78,7 @@ export async function getCurrentStreak(): Promise<number> {
 
       // Check-ins recorded on dateStr
       const checkIn = allCheckIns.find((c) => c.date === dateStr);
-      const lanes: Lane[] = checkIn ? JSON.parse(checkIn.lanesTouched) : [];
+      const lanes: Lane[] = checkIn && checkIn.lanesTouched ? JSON.parse(checkIn.lanesTouched) : [];
 
       const hasCompletedActivity = completedOnDate.length > 0 || lanes.length > 0;
 

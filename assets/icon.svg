@@ -1,0 +1,13 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- Solid Dark Navy Background Container -->
+  <rect width="512" height="512" rx="115" fill="#0F172A"/>
+  
+  <!-- Outer Study Timer Ring -->
+  <circle cx="256" cy="268" r="140" stroke="#FFFFFF" stroke-width="28"/>
+  
+  <!-- Top Coral Accent Dot -->
+  <circle cx="256" cy="128" r="22" fill="#FF5722"/>
+  
+  <!-- Task Completion Checkmark -->
+  <path d="M196 268L236 308L326 208" stroke="#FFFFFF" stroke-width="32" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

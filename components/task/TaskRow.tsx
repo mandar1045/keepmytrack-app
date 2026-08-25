@@ -285,20 +285,29 @@ export default function TaskRow({
 
               {/* Subtasks progress badge */}
               {(() => {
-                const items: any[] = JSON.parse(task.subtasks ?? "[]");
-                if (items.length === 0) return null;
-                const doneCount = items.filter((s) => s.completed).length;
-                return (
-                  <View className="flex-row items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5">
-                    <Ionicons name="checkbox-outline" size={12} color="#64748B" />
-                    <Text
-                      className="text-xs font-medium text-slate-600"
-                      style={{ fontFamily: "JetBrainsMono_500Medium" }}
-                    >
-                      {doneCount}/{items.length}
-                    </Text>
-                  </View>
-                );
+                try {
+                  let items: any[] = [];
+                  if (typeof task.subtasks === "string") {
+                    items = JSON.parse(task.subtasks);
+                  } else if (Array.isArray(task.subtasks)) {
+                    items = task.subtasks;
+                  }
+                  if (!Array.isArray(items) || items.length === 0) return null;
+                  const doneCount = items.filter((s) => s?.completed).length;
+                  return (
+                    <View className="flex-row items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5">
+                      <Ionicons name="checkbox-outline" size={12} color="#64748B" />
+                      <Text
+                        className="text-xs font-medium text-slate-600"
+                        style={{ fontFamily: "JetBrainsMono_500Medium" }}
+                      >
+                        {doneCount}/{items.length}
+                      </Text>
+                    </View>
+                  );
+                } catch {
+                  return null;
+                }
               })()}
 
               {/* Recurrence rule */}

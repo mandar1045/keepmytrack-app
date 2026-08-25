@@ -2,6 +2,8 @@ import { create } from "zustand";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { AppState, type AppStateStatus } from "react-native";
 import * as Crypto from "expo-crypto";
+import { auth, db } from "../lib/firebase";
+import { doc, getDoc, setDoc, onSnapshot, Unsubscribe } from "firebase/firestore";
 import {
   fetchLeetCodeStats,
   fetchGitHubStats,
@@ -67,6 +69,7 @@ interface IntegrationState {
 const STORAGE_KEY = "focustrack_integration_config_v4";
 let autoSyncInterval: ReturnType<typeof setInterval> | null = null;
 let appStateSubscription: any = null;
+let integrationUnsubscribe: Unsubscribe | null = null;
 
 const generateVerificationCode = () => {
   const code = Math.floor(1000 + Math.random() * 9000).toString();
@@ -103,7 +106,6 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
 
       if (json) {
         const parsed = JSON.parse(json);
-
         const lcValid = isAuthValidFor30Days(parsed.leetcodeVerifiedAt).isValid;
         const ghValid = isAuthValidFor30Days(parsed.githubAuthenticatedAt).isValid;
         const gfValid = isAuthValidFor30Days(parsed.googleFitAuthenticatedAt).isValid;
@@ -123,15 +125,43 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
           googleFitAuthenticated: gfValid && Boolean(storedGfToken),
           googleFitAuthenticatedAt: parsed.googleFitAuthenticatedAt || null,
         });
-      } else {
-        const code = generateVerificationCode();
-        set({
-          leetcodeVerificationCode: code,
-          githubToken: storedGhToken || "",
-          githubAuthenticated: Boolean(storedGhToken),
-          googleFitToken: storedGfToken || "",
-          googleFitAuthenticated: Boolean(storedGfToken),
-          googleFitAuthenticatedAt: null,
+      }
+
+      // Cloud Integration Sync (Firestore)
+      const user = auth.currentUser;
+      if (user) {
+        const configDocRef = doc(db, 'users', user.uid, 'integrations', 'config');
+        if (integrationUnsubscribe) {
+          integrationUnsubscribe();
+          integrationUnsubscribe = null;
+        }
+
+        integrationUnsubscribe = onSnapshot(configDocRef, async (snapshot) => {
+          if (snapshot.exists()) {
+            const data = snapshot.data();
+            const lcValid = isAuthValidFor30Days(data.leetcodeVerifiedAt).isValid;
+            const ghValid = isAuthValidFor30Days(data.githubAuthenticatedAt).isValid;
+            const gfValid = isAuthValidFor30Days(data.googleFitAuthenticatedAt).isValid;
+
+            if (data.githubToken) await saveGitHubToken(data.githubToken);
+            if (data.googleFitToken) await saveGoogleFitToken(data.googleFitToken);
+
+            set({
+              leetcodeUsername: data.leetcodeUsername || get().leetcodeUsername,
+              leetcodeVerificationCode: data.leetcodeVerificationCode || get().leetcodeVerificationCode,
+              leetcodeVerified: lcValid && Boolean(data.leetcodeVerified),
+              leetcodeVerifiedAt: data.leetcodeVerifiedAt || get().leetcodeVerifiedAt,
+
+              githubUsername: data.githubUsername || get().githubUsername,
+              githubToken: data.githubToken || get().githubToken,
+              githubAuthenticated: ghValid && Boolean(data.githubToken || get().githubToken),
+              githubAuthenticatedAt: data.githubAuthenticatedAt || get().githubAuthenticatedAt,
+
+              googleFitToken: data.googleFitToken || get().googleFitToken,
+              googleFitAuthenticated: gfValid && Boolean(data.googleFitToken || get().googleFitToken),
+              googleFitAuthenticatedAt: data.googleFitAuthenticatedAt || get().googleFitAuthenticatedAt,
+            });
+          }
         });
       }
     } catch (e) {
@@ -151,19 +181,24 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
 
     set(nextState);
 
+    const fullConfig = {
+      leetcodeUsername: nextState.leetcodeUsername,
+      leetcodeVerificationCode: get().leetcodeVerificationCode,
+      leetcodeVerified: nextState.leetcodeVerified,
+      leetcodeVerifiedAt: get().leetcodeVerifiedAt,
+      githubUsername: nextState.githubUsername,
+      githubToken: get().githubToken,
+      githubAuthenticatedAt: get().githubAuthenticatedAt,
+      googleFitToken: get().googleFitToken,
+      googleFitAuthenticatedAt: get().googleFitAuthenticatedAt,
+    };
+
     try {
-      await AsyncStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          leetcodeUsername: nextState.leetcodeUsername,
-          leetcodeVerificationCode: get().leetcodeVerificationCode,
-          leetcodeVerified: nextState.leetcodeVerified,
-          leetcodeVerifiedAt: get().leetcodeVerifiedAt,
-          githubUsername: nextState.githubUsername,
-          githubAuthenticatedAt: get().githubAuthenticatedAt,
-          googleFitAuthenticatedAt: get().googleFitAuthenticatedAt,
-        })
-      );
+      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(fullConfig));
+      const user = auth.currentUser;
+      if (user) {
+        await setDoc(doc(db, 'users', user.uid, 'integrations', 'config'), fullConfig, { merge: true });
+      }
     } catch (e) {
       console.warn("Failed to save integration config:", e);
     }
@@ -270,6 +305,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
     const lcValid = isAuthValidFor30Days(leetcodeVerifiedAt).isValid;
     const ghValid = isAuthValidFor30Days(githubAuthenticatedAt).isValid;
     const gfValid = isAuthValidFor30Days(googleFitAuthenticatedAt).isValid;
+    const isGhConnected = Boolean(githubToken.trim()) && ghValid;
     const isGfConnected = googleFitAuthenticated && gfValid;
 
     try {
@@ -304,15 +340,15 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
       const { tasks, completeTask, updateTask } = useTaskStore.getState();
 
       for (const task of tasks) {
-        if (task.status === "done") continue;
+        if (!task || task.status === "done") continue;
 
-        const lowerTitle = task.title.toLowerCase();
+        const lowerTitle = (task.title || "").toLowerCase();
         const lowerNotes = (task.notes || "").toLowerCase();
         const fullText = `${lowerTitle} ${lowerNotes}`;
 
         // A. LeetCode / DSA Tasks
         if ((fullText.includes("leetcode") || fullText.includes("dsa")) && (leetcodeVerified || lcValid)) {
-          const target = extractTargetNumber(task.title);
+          const target = extractTargetNumber(task.title || "");
 
           if (lcStats && lcStats.recentSubmissionsToday.length > 0) {
             const currentSubtasks: SubtaskItem[] = JSON.parse(task.subtasks ?? "[]");
@@ -322,7 +358,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
             for (const sub of lcStats.recentSubmissionsToday) {
               const itemTitle = `LeetCode: ${sub.title}`;
               const exists = updatedSubtasks.some(
-                (s) => s.title.toLowerCase() === itemTitle.toLowerCase()
+                (s) => (s?.title || "").toLowerCase() === itemTitle.toLowerCase()
               );
 
               if (!exists) {
@@ -335,7 +371,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
               }
             }
 
-            const statusNote = `⚡ Verified LeetCode: ${lcSolved}/${target} solved today`;
+            const statusNote = `⚡ Authenticated LeetCode: ${lcSolved}/${target} problems solved today`;
 
             if (addedNew || lcSolved >= target) {
               await updateTask(task.id, {
@@ -350,9 +386,17 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
           }
         }
 
-        // B. GitHub Tasks (Specific Selected Repo or General)
-        if (task.githubRepo || fullText.includes("github") || fullText.includes("commit") || fullText.includes("push code")) {
-          const target = extractTargetNumber(task.title);
+        // B. GitHub Code / Commit Tasks
+        if (
+          isGhConnected && (
+          fullText.includes("github") ||
+          fullText.includes("commit") ||
+          fullText.includes("code") ||
+          fullText.includes("repo") ||
+          fullText.includes("push") ||
+          Boolean(task.githubRepo))
+        ) {
+          const target = extractTargetNumber(task.title || "");
 
           // Priority 1: Specific Selected Repository Auto-Sync
           if (task.githubRepo && githubToken.trim()) {
@@ -362,7 +406,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
               const updatedSubtasks = [...currentSubtasks];
               const itemTitle = `Pushed updates to ${task.githubRepo}`;
               const exists = updatedSubtasks.some(
-                (s) => s.title.toLowerCase() === itemTitle.toLowerCase()
+                (s) => (s?.title || "").toLowerCase() === itemTitle.toLowerCase()
               );
 
               if (!exists) {
@@ -391,7 +435,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
             for (const commit of ghStats.recentCommitsToday) {
               const itemTitle = `GitHub (${commit.repo}): ${commit.message}`;
               const exists = updatedSubtasks.some(
-                (s) => s.title.toLowerCase() === itemTitle.toLowerCase()
+                (s) => (s?.title || "").toLowerCase() === itemTitle.toLowerCase()
               );
 
               if (!exists) {
@@ -430,7 +474,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
           fullText.includes("fitness") ||
           fullText.includes("walk"))
         ) {
-          const targetMinutes = extractTargetMinutes(task.title);
+          const targetMinutes = extractTargetMinutes(task.title || "");
 
           if (gfStats && gfStats.activitiesToday.length > 0) {
             const currentSubtasks: SubtaskItem[] = JSON.parse(task.subtasks ?? "[]");
@@ -440,7 +484,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
             for (const act of gfStats.activitiesToday) {
               const itemTitle = `Fit: ${act.durationMinutes} mins ${act.activityName} (${act.timeRange})`;
               const exists = updatedSubtasks.some(
-                (s) => s.title.toLowerCase() === itemTitle.toLowerCase()
+                (s) => (s?.title || "").toLowerCase() === itemTitle.toLowerCase()
               );
 
               if (!exists) {
@@ -453,7 +497,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
               }
             }
 
-            const statusNote = `🏃 Verified Fit: ${gfActiveMinutes}/${targetMinutes || 30} mins active today`;
+            const statusNote = `🏃 Authenticated Google Fit: ${gfActiveMinutes}/${targetMinutes} mins active today`;
 
             if (addedNew || (targetMinutes > 0 && gfActiveMinutes >= targetMinutes)) {
               await updateTask(task.id, {
@@ -465,6 +509,60 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
                 await completeTask(task.id);
               }
             }
+          }
+        }
+      }
+
+      // 5. Automatic Log Task Creation if commits/solves exist today but no task was matched
+      const { addTask } = useTaskStore.getState();
+      const todayStr = new Date().toISOString().slice(0, 10);
+
+      if (lcSolved > 0) {
+        const currentTasks = useTaskStore.getState().tasks;
+        const hasLcTaskToday = currentTasks.some(
+          (t) => t && ((t.title || "").toLowerCase().includes("leetcode") || (t.title || "").toLowerCase().includes("dsa")) &&
+                 ((t.createdAt && t.createdAt.startsWith(todayStr)) || (t.completedAt && t.completedAt.startsWith(todayStr)))
+        );
+        if (!hasLcTaskToday) {
+          const newTask = await addTask(
+            `⚡ LeetCode: ${lcSolved} Problem${lcSolved > 1 ? "s" : ""} Solved`,
+            {
+              lane: "study",
+              notes: `Auto-verified LeetCode activity for @${leetcodeUsername}`,
+              subtasks: (lcStats?.recentSubmissionsToday || []).map((sub) => ({
+                id: Crypto.randomUUID(),
+                title: `Solved ${sub.title}`,
+                completed: true,
+              })),
+            }
+          );
+          if (newTask && newTask.id) {
+            await useTaskStore.getState().completeTask(newTask.id);
+          }
+        }
+      }
+
+      if (ghCommits > 0) {
+        const currentTasks = useTaskStore.getState().tasks;
+        const hasGhTaskToday = currentTasks.some(
+          (t) => t && ((t.title || "").toLowerCase().includes("github") || (t.title || "").toLowerCase().includes("commit")) &&
+                 ((t.createdAt && t.createdAt.startsWith(todayStr)) || (t.completedAt && t.completedAt.startsWith(todayStr)))
+        );
+        if (!hasGhTaskToday) {
+          const newTask = await addTask(
+            `🐙 GitHub: ${ghCommits} Commit${ghCommits > 1 ? "s" : ""} Pushed`,
+            {
+              lane: "work",
+              notes: `Auto-authenticated GitHub commits for @${githubUsername || "developer"}`,
+              subtasks: (ghStats?.recentCommitsToday || []).map((c) => ({
+                id: Crypto.randomUUID(),
+                title: `${c.repo}: ${c.message}`,
+                completed: true,
+              })),
+            }
+          );
+          if (newTask && newTask.id) {
+            await useTaskStore.getState().completeTask(newTask.id);
           }
         }
       }

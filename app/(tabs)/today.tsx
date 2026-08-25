@@ -4,12 +4,14 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { useTaskStore } from "../../store/taskStore";
+import { useProjectStore } from "../../store/projectStore";
 import { useIntegrationStore } from "../../store/integrationStore";
 import { useUserStore } from "../../store/userStore";
-import { db } from "../../db/client";
-import { dailyCheckIns } from "../../db/schema";
+import { auth, db as firestoreDb } from "../../lib/firebase";
+import { collection, getDocs } from "firebase/firestore";
 import TaskRow from "../../components/task/TaskRow";
 import QuickAddSheet from "../../components/task/QuickAddSheet";
+import DeleteTaskModal from "../../components/task/DeleteTaskModal";
 import { colors, laneLabels, type Lane } from "../../theme/tokens";
 import type { Task } from "../../db/schema";
 import { getCurrentStreak } from "../../lib/streak";
@@ -40,6 +42,9 @@ export default function TodayScreen() {
   const [selectedLaneFilter, setSelectedLaneFilter] = useState<Lane | "all">("all");
   const [quickAddVisible, setQuickAddVisible] = useState(false);
 
+  const [taskToDelete, setTaskToDelete] = useState<Task | null>(null);
+  const [deleteModalVisible, setDeleteModalVisible] = useState(false);
+
   const [streakDays, setStreakDays] = useState<
     { date: string; lanesTouched: Lane[] }[]
   >([]);
@@ -51,12 +56,20 @@ export default function TodayScreen() {
       await loadUserProfile();
       await checkOverdueCommitments();
 
-      const checkIns = await db.select().from(dailyCheckIns);
-      const last14 = checkIns.slice(-14).map((c) => ({
-        date: c.date,
-        lanesTouched: JSON.parse(c.lanesTouched || "[]") as Lane[],
-      }));
-      setStreakDays(last14);
+      const user = auth.currentUser;
+      if (user) {
+        const checkInsSnapshot = await getDocs(collection(firestoreDb, 'users', user.uid, 'dailyCheckIns'));
+        const checkIns = checkInsSnapshot.docs.map(d => d.data() as { date: string, lanesTouched: string });
+        
+        // sort by date ascending so slice(-14) gets latest 14 days
+        checkIns.sort((a, b) => a.date.localeCompare(b.date));
+        
+        const last14 = checkIns.slice(-14).map((c) => ({
+          date: c.date,
+          lanesTouched: c.lanesTouched ? JSON.parse(c.lanesTouched) as Lane[] : [],
+        }));
+        setStreakDays(last14);
+      }
 
       const streak = await getCurrentStreak();
       setCurrentStreak(streak);
@@ -72,6 +85,8 @@ export default function TodayScreen() {
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     await syncNow();
+    await useTaskStore.getState().hydrate();
+    await useProjectStore.getState().hydrate();
     await loadData();
     setRefreshing(false);
   }, [loadData, syncNow]);
@@ -81,9 +96,19 @@ export default function TodayScreen() {
     await loadData();
   };
 
-  const handleDelete = async (taskId: string) => {
-    await deleteTask(taskId);
-    await loadData();
+  const handleDelete = (taskId: string) => {
+    const target = tasks.find((t) => t.id === taskId);
+    if (target) {
+      setTaskToDelete(target);
+      setDeleteModalVisible(true);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (taskToDelete) {
+      await deleteTask(taskToDelete.id);
+      await loadData();
+    }
   };
 
   const handlePress = (task: Task) => {
@@ -455,6 +480,14 @@ export default function TodayScreen() {
       <QuickAddSheet
         visible={quickAddVisible}
         onClose={() => setQuickAddVisible(false)}
+      />
+
+      {/* Delete Task Password Confirmation Modal */}
+      <DeleteTaskModal
+        visible={deleteModalVisible}
+        taskTitle={taskToDelete?.title || "Commitment"}
+        onClose={() => setDeleteModalVisible(false)}
+        onConfirmDelete={handleConfirmDelete}
       />
     </SafeAreaView>
   );

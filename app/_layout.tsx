@@ -1,5 +1,5 @@
-import { useEffect } from "react";
-import { Stack } from "expo-router";
+import { useEffect, useState } from "react";
+import { Stack, useRouter, useSegments } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useFonts } from "expo-font";
 import {
@@ -20,9 +20,11 @@ import {
 import * as SplashScreen from "expo-splash-screen";
 
 import "../global.css";
-import { initDatabase } from "../db/init";
+import { auth } from "../lib/firebase";
+import { onAuthStateChanged, type User } from "firebase/auth";
 import { useTaskStore } from "../store/taskStore";
 import { useProjectStore } from "../store/projectStore";
+import { useUserStore } from "../store/userStore";
 import { useIntegrationStore } from "../store/integrationStore";
 import { requestNotificationPermissions } from "../lib/notifications";
 
@@ -30,6 +32,10 @@ import { requestNotificationPermissions } from "../lib/notifications";
 SplashScreen.preventAutoHideAsync();
 
 export default function RootLayout() {
+  const [user, setUser] = useState<User | null | undefined>(undefined);
+  const [isHydrated, setIsHydrated] = useState(false);
+  const router = useRouter();
+  const segments = useSegments();
   const [fontsLoaded, fontError] = useFonts({
     SpaceGrotesk_500Medium,
     SpaceGrotesk_600SemiBold,
@@ -41,33 +47,88 @@ export default function RootLayout() {
     JetBrainsMono_500Medium,
     JetBrainsMono_700Bold,
   });
+  const isOnboarded = useUserStore((s) => s.isOnboarded);
 
   useEffect(() => {
+    let isMounted = true;
+    let isResolved = false;
+    let unsubscribe: () => void;
+
     async function prepare() {
       try {
-        await initDatabase();
-        // Hydrate stores after DB is ready
-        await Promise.all([
-          useTaskStore.getState().hydrate(),
-          useProjectStore.getState().hydrate(),
-          useIntegrationStore.getState().loadConfig(),
-        ]);
-        // Request notification permissions
-        await requestNotificationPermissions();
+        await new Promise<void>((resolve) => {
+          const timeout = setTimeout(() => {
+            if (!isResolved) {
+              isResolved = true;
+              if (isMounted) setUser(auth.currentUser ?? null);
+              resolve();
+            }
+          }, 600);
+
+          unsubscribe = onAuthStateChanged(auth, (u) => {
+            if (isMounted) {
+              setUser(u);
+            }
+            if (!isResolved) {
+              isResolved = true;
+              clearTimeout(timeout);
+              resolve();
+            }
+          });
+        });
+
+        if (isMounted) setIsHydrated(true);
+
+        void requestNotificationPermissions().catch((error) =>
+          console.warn("Notification permission request failed:", error)
+        );
       } catch (e) {
-        console.warn("Database initialization error:", e);
+        console.warn("Initialization error:", e);
+        if (isMounted) setIsHydrated(true);
       }
     }
     prepare();
+
+    return () => {
+      isMounted = false;
+      if (unsubscribe) unsubscribe();
+    };
   }, []);
 
+  // When user changes after initial hydration (e.g. login/logout), re-hydrate profile
   useEffect(() => {
-    if (fontsLoaded || fontError) {
-      SplashScreen.hideAsync();
-    }
-  }, [fontsLoaded, fontError]);
+    if (!isHydrated || user === undefined) return;
+    void Promise.all([
+      useUserStore.getState().loadUserProfile(),
+      useTaskStore.getState().hydrate(),
+      useProjectStore.getState().hydrate(),
+      useIntegrationStore.getState().loadConfig(),
+    ]).catch((err) => console.warn("Re-hydration error:", err));
+  }, [user, isHydrated]);
 
-  if (!fontsLoaded && !fontError) {
+  useEffect(() => {
+    if (isHydrated) {
+      SplashScreen.hideAsync().catch(() => {});
+    }
+  }, [isHydrated]);
+
+  useEffect(() => {
+    if (user === undefined || !isHydrated) return;
+    
+    const currentRoute = segments[0] as string | undefined;
+    const inAuthRoute = currentRoute === "login";
+    const isLandingScreen = !currentRoute || (currentRoute as string) === "index";
+    
+    if (!user && !inAuthRoute) {
+      // Not authenticated → go to login
+      router.replace("/login");
+    } else if (user && (inAuthRoute || isLandingScreen)) {
+      // Authenticated user on login/landing screen → go straight to main workspace tab
+      router.replace("/(tabs)/today");
+    }
+  }, [user, isHydrated, segments]);
+
+  if (!isHydrated) {
     return null;
   }
 

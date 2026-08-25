@@ -18,6 +18,7 @@ import { useIntegrationStore } from "../../store/integrationStore";
 import { fetchGitHubRepositories, type GitHubRepoItem } from "../../lib/integrations";
 import { GitHubLogo } from "../../components/ui/BrandLogos";
 import SubtaskChecklist from "../../components/task/SubtaskChecklist";
+import DeleteTaskModal from "../../components/task/DeleteTaskModal";
 import {
   colors,
   laneColors,
@@ -42,6 +43,8 @@ export default function TaskDetailScreen() {
   const router = useRouter();
   const { tasks, updateTask, deleteTask, completeTask } = useTaskStore();
   const { getActiveProjects } = useProjectStore();
+
+  const [deleteModalVisible, setDeleteModalVisible] = useState(false);
 
   const task = tasks.find((t) => t.id === id);
   const allProjects = getActiveProjects();
@@ -93,17 +96,14 @@ export default function TaskDetailScreen() {
   }, [title, notes, lane, status, priority, projectId, recurrence, githubRepo]);
 
   const handleDelete = () => {
-    Alert.alert("Delete Task", "Are you sure? This cannot be undone.", [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Delete",
-        style: "destructive",
-        onPress: async () => {
-          await deleteTask(id!);
-          router.back();
-        },
-      },
-    ]);
+    setDeleteModalVisible(true);
+  };
+
+  const handleConfirmDelete = async () => {
+    if (id) {
+      await deleteTask(id);
+      router.back();
+    }
   };
 
   const handleToggleComplete = async () => {
@@ -569,7 +569,17 @@ export default function TaskDetailScreen() {
             {/* Subtasks Checklist */}
             <SubtaskChecklist
               taskId={task.id}
-              subtasks={JSON.parse(task.subtasks ?? "[]")}
+              subtasks={(() => {
+                try {
+                  return typeof task.subtasks === "string"
+                    ? JSON.parse(task.subtasks)
+                    : Array.isArray(task.subtasks)
+                    ? task.subtasks
+                    : [];
+                } catch {
+                  return [];
+                }
+              })()}
             />
           </View>
 
@@ -586,6 +596,14 @@ export default function TaskDetailScreen() {
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+
+      {/* Delete Task Password Confirmation Modal */}
+      <DeleteTaskModal
+        visible={deleteModalVisible}
+        taskTitle={task?.title || "Commitment"}
+        onClose={() => setDeleteModalVisible(false)}
+        onConfirmDelete={handleConfirmDelete}
+      />
     </SafeAreaView>
   );
 }

@@ -12,14 +12,19 @@ import { Ionicons } from "@expo/vector-icons";
 import { useTaskStore } from "../../store/taskStore";
 import { useIntegrationStore } from "../../store/integrationStore";
 import TaskRow from "../../components/task/TaskRow";
+import DeleteTaskModal from "../../components/task/DeleteTaskModal";
 import { colors, laneColors, laneLabels, type Lane } from "../../theme/tokens";
+import type { Task } from "../../db/schema";
 
 export default function InboxScreen() {
   const router = useRouter();
-  const { getInboxTasks, completeTask, deleteTask, updateTask } =
+  const { getInboxTasks, completeTask, deleteTask, updateTask, tasks } =
     useTaskStore();
   const { leetcodeStats, githubStats, googleFitStats, syncNow } = useIntegrationStore();
   const [refreshing, setRefreshing] = useState(false);
+
+  const [taskToDelete, setTaskToDelete] = useState<Task | null>(null);
+  const [deleteModalVisible, setDeleteModalVisible] = useState(false);
 
   const inboxTasks = getInboxTasks();
 
@@ -34,8 +39,18 @@ export default function InboxScreen() {
     await completeTask(id);
   };
 
-  const handleDelete = async (id: string) => {
-    await deleteTask(id);
+  const handleDelete = (id: string) => {
+    const target = tasks.find((t) => t.id === id);
+    if (target) {
+      setTaskToDelete(target);
+      setDeleteModalVisible(true);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (taskToDelete) {
+      await deleteTask(taskToDelete.id);
+    }
   };
 
   const handlePress = (task: any) => {
@@ -227,6 +242,14 @@ export default function InboxScreen() {
           </View>
         )}
       </ScrollView>
+
+      {/* Delete Task Password Confirmation Modal */}
+      <DeleteTaskModal
+        visible={deleteModalVisible}
+        taskTitle={taskToDelete?.title || "Commitment"}
+        onClose={() => setDeleteModalVisible(false)}
+        onConfirmDelete={handleConfirmDelete}
+      />
     </SafeAreaView>
   );
 }

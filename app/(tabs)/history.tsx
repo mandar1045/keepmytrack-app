@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, Component, type ReactNode } from "react";
 import {
   View,
   Text,
@@ -11,9 +11,10 @@ import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { useTaskStore } from "../../store/taskStore";
 import { useIntegrationStore } from "../../store/integrationStore";
-import { db } from "../../db/client";
-import { studySessions } from "../../db/schema";
+import { auth, db as firestoreDb } from "../../lib/firebase";
+import { collection, getDocs } from "firebase/firestore";
 import TaskRow from "../../components/task/TaskRow";
+import DeleteTaskModal from "../../components/task/DeleteTaskModal";
 import { colors } from "../../theme/tokens";
 import type { Task, StudySession } from "../../db/schema";
 
@@ -28,21 +29,33 @@ interface DayOption {
 /**
  * Timezone-safe local date string generator (YYYY-MM-DD)
  */
+/**
+ * Timezone-safe local date string generator (YYYY-MM-DD)
+ */
 function getLocalDateStr(dateInput?: Date | string | null): string {
-  const d = dateInput ? new Date(dateInput) : new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
+  if (!dateInput) return "";
+  try {
+    const d = new Date(dateInput);
+    if (isNaN(d.getTime())) return "";
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  } catch {
+    return "";
+  }
 }
 
-export default function HistoryScreen() {
+function HistoryScreen() {
   const router = useRouter();
-  const { tasks, completeTask, deleteTask } = useTaskStore();
+  const { tasks = [], completeTask, deleteTask } = useTaskStore();
   const { leetcodeStats, githubStats, googleFitStats, syncNow } = useIntegrationStore();
 
   const [refreshing, setRefreshing] = useState(false);
   const [sessions, setSessions] = useState<StudySession[]>([]);
+
+  const [taskToDelete, setTaskToDelete] = useState<Task | null>(null);
+  const [deleteModalVisible, setDeleteModalVisible] = useState(false);
 
   // Generate 30-day date carousel options (Local Timezone Safe)
   const dayOptions = useMemo<DayOption[]>(() => {
@@ -77,23 +90,38 @@ export default function HistoryScreen() {
     return list;
   }, []);
 
-  const [selectedDateStr, setSelectedDateStr] = useState<string>(dayOptions[0].dateStr);
+  const [selectedDateStr, setSelectedDateStr] = useState<string>(
+    dayOptions[0]?.dateStr || getLocalDateStr()
+  );
 
   // Keep selectedDateStr in sync if date changes at midnight
   useEffect(() => {
-    if (dayOptions.length > 0) {
+    if (dayOptions.length > 0 && !selectedDateStr) {
       setSelectedDateStr(dayOptions[0].dateStr);
     }
-  }, [dayOptions]);
+  }, [dayOptions, selectedDateStr]);
 
   const selectedDayInfo = useMemo(() => {
-    return dayOptions.find((d) => d.dateStr === selectedDateStr) || dayOptions[0];
+    return (
+      dayOptions.find((d) => d.dateStr === selectedDateStr) ||
+      dayOptions[0] || {
+        dateStr: getLocalDateStr(),
+        displayDay: "1",
+        displayWeekday: "Today",
+        fullFormatted: "Today",
+        isToday: true,
+      }
+    );
   }, [dayOptions, selectedDateStr]);
 
   const loadData = useCallback(async () => {
     try {
-      const allSessions = await db.select().from(studySessions);
-      setSessions(allSessions);
+      const user = auth.currentUser;
+      if (user) {
+        const snapshot = await getDocs(collection(firestoreDb, 'users', user.uid, 'studySessions'));
+        const allSessions = snapshot.docs.map(d => d.data() as StudySession);
+        setSessions(allSessions || []);
+      }
     } catch (e) {
       console.warn("Failed to load history sessions:", e);
     }
@@ -112,8 +140,8 @@ export default function HistoryScreen() {
 
   // Tasks completed on selected date (Local Timezone Safe)
   const completedOnSelectedDate = useMemo(() => {
-    return tasks.filter((t) => {
-      if (t.status !== "done") return false;
+    return (tasks || []).filter((t) => {
+      if (!t || t.status !== "done") return false;
       const targetDate = t.completedAt || t.updatedAt;
       return targetDate ? getLocalDateStr(targetDate) === selectedDateStr : false;
     });
@@ -121,27 +149,33 @@ export default function HistoryScreen() {
 
   // Tasks created or active on selected date (Local Timezone Safe)
   const activeOrFailedOnSelectedDate = useMemo(() => {
-    return tasks.filter((t) => {
-      if (t.status === "done") return false;
+    const isToday = selectedDayInfo?.isToday ?? false;
+    return (tasks || []).filter((t) => {
+      if (!t || t.status === "done") return false;
       const createdDate = t.createdAt ? getLocalDateStr(t.createdAt) : "";
       const dueDate = t.dueAt ? getLocalDateStr(t.dueAt) : "";
 
-      if (selectedDayInfo.isToday) {
+      if (isToday) {
         return createdDate === selectedDateStr || dueDate === selectedDateStr || t.lane === "daily";
       }
 
       // For past dates, include failed tasks or tasks created/due on that date
       return createdDate === selectedDateStr || dueDate === selectedDateStr;
     });
-  }, [tasks, selectedDateStr, selectedDayInfo.isToday]);
+  }, [tasks, selectedDateStr, selectedDayInfo]);
 
   // Study sessions logged on selected date (Local Timezone Safe)
   const studySessionsOnSelectedDate = useMemo(() => {
-    return sessions.filter((s) => s.startedAt && getLocalDateStr(s.startedAt) === selectedDateStr);
+    return (sessions || []).filter(
+      (s) => s && s.startedAt && getLocalDateStr(s.startedAt) === selectedDateStr
+    );
   }, [sessions, selectedDateStr]);
 
   const totalStudyMinutesOnSelectedDate = useMemo(() => {
-    return studySessionsOnSelectedDate.reduce((sum, s) => sum + s.durationMinutes, 0);
+    return studySessionsOnSelectedDate.reduce(
+      (sum, s) => sum + (Number(s?.durationMinutes) || 0),
+      0
+    );
   }, [studySessionsOnSelectedDate]);
 
   // Progress percentage calculation for selected date
@@ -163,9 +197,19 @@ export default function HistoryScreen() {
     await loadData();
   };
 
-  const handleDelete = async (taskId: string) => {
-    await deleteTask(taskId);
-    await loadData();
+  const handleDelete = (taskId: string) => {
+    const target = tasks.find((t) => t.id === taskId);
+    if (target) {
+      setTaskToDelete(target);
+      setDeleteModalVisible(true);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (taskToDelete) {
+      await deleteTask(taskToDelete.id);
+      await loadData();
+    }
   };
 
   return (
@@ -393,6 +437,62 @@ export default function HistoryScreen() {
           </View>
         )}
       </ScrollView>
+
+      {/* Delete Task Password Confirmation Modal */}
+      <DeleteTaskModal
+        visible={deleteModalVisible}
+        taskTitle={taskToDelete?.title || "Commitment"}
+        onClose={() => setDeleteModalVisible(false)}
+        onConfirmDelete={handleConfirmDelete}
+      />
     </SafeAreaView>
+  );
+}
+
+class HistoryErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; error: Error | null }
+> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: any) {
+    console.error("HistoryScreen caught error:", error, errorInfo);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <SafeAreaView className="flex-1 bg-slate-900 justify-center items-center p-6">
+          <Ionicons name="warning-outline" size={48} color="#F59E0B" />
+          <Text className="mt-4 text-lg font-bold text-white">History Screen</Text>
+          <Text className="mt-2 text-xs text-slate-400 text-center">
+            {this.state.error?.message || "An error occurred loading History data."}
+          </Text>
+          <Pressable
+            onPress={() => this.setState({ hasError: false, error: null })}
+            className="mt-6 rounded-xl bg-indigo-600 px-5 py-3"
+          >
+            <Text className="text-xs font-bold text-white">Reload History</Text>
+          </Pressable>
+        </SafeAreaView>
+      );
+    }
+
+    return this.props.children;
+  }
+}
+
+export default function HistoryScreenWrapper() {
+  return (
+    <HistoryErrorBoundary>
+      <HistoryScreen />
+    </HistoryErrorBoundary>
   );
 }

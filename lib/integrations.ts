@@ -173,8 +173,17 @@ export async function verifyLeetCodeOwnership(
 export async function fetchLeetCodeStats(
   username: string
 ): Promise<LeetCodeStats | null> {
-  if (!username.trim()) return null;
+  const cleanUser = username.trim();
+  if (!cleanUser) return null;
 
+  const now = new Date();
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  ).getTime() / 1000;
+
+  // Primary: Direct GraphQL query
   try {
     const query = `
       query getUserProfile($username: String!) {
@@ -197,52 +206,81 @@ export async function fetchLeetCodeStats(
     const response = await fetch("https://leetcode.com/graphql", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query, variables: { username: username.trim() } }),
+      body: JSON.stringify({ query, variables: { username: cleanUser } }),
     });
 
-    if (!response.ok) return null;
+    if (response.ok) {
+      const data = await response.json();
+      const matchedUser = data?.data?.matchedUser;
+      const recentSubmissions: any[] = data?.data?.recentAcSubmissionList || [];
 
-    const data = await response.json();
-    const matchedUser = data?.data?.matchedUser;
-    const recentSubmissions: any[] = data?.data?.recentAcSubmissionList || [];
+      if (matchedUser) {
+        const allStats = matchedUser.submitStats?.acSubmissionNum || [];
+        const totalItem = allStats.find((s: any) => s.difficulty === "All");
+        const totalSolved = totalItem ? totalItem.count : 0;
 
-    if (!matchedUser) return null;
+        const seenTitles = new Set<string>();
+        const todaySubmissions: { title: string; titleSlug: string; timestamp: string }[] = [];
 
-    const allStats = matchedUser.submitStats?.acSubmissionNum || [];
-    const totalItem = allStats.find((s: any) => s.difficulty === "All");
-    const totalSolved = totalItem ? totalItem.count : 0;
+        for (const sub of recentSubmissions) {
+          const subTime = parseInt(sub.timestamp, 10);
+          if (subTime >= startOfToday && !seenTitles.has(sub.title)) {
+            seenTitles.add(sub.title);
+            todaySubmissions.push({
+              title: sub.title,
+              titleSlug: sub.titleSlug || sub.title.toLowerCase().replace(/\s+/g, "-"),
+              timestamp: sub.timestamp,
+            });
+          }
+        }
 
-    const now = new Date();
-    const startOfToday = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate()
-    ).getTime() / 1000;
-
-    const seenTitles = new Set<string>();
-    const todaySubmissions: { title: string; titleSlug: string; timestamp: string }[] = [];
-
-    for (const sub of recentSubmissions) {
-      const subTime = parseInt(sub.timestamp, 10);
-      if (subTime >= startOfToday && !seenTitles.has(sub.title)) {
-        seenTitles.add(sub.title);
-        todaySubmissions.push({
-          title: sub.title,
-          titleSlug: sub.titleSlug,
-          timestamp: sub.timestamp,
-        });
+        return {
+          solvedToday: todaySubmissions.length,
+          totalSolved,
+          recentSubmissionsToday: todaySubmissions,
+          isVerified: true,
+        };
       }
     }
-
-    return {
-      solvedToday: todaySubmissions.length,
-      totalSolved,
-      recentSubmissionsToday: todaySubmissions,
-      isVerified: true,
-    };
   } catch (e) {
-    return null;
+    console.warn("LeetCode GraphQL direct fetch warning, attempting REST proxy fallback:", e);
   }
+
+  // Fallback 1: Faisal Shohag LeetCode REST Proxy
+  try {
+    const res = await fetch(`https://leetcode-api.faisalshohag.com/${encodeURIComponent(cleanUser)}`);
+    if (res.ok) {
+      const data = await res.json();
+      const totalSolved = data.totalSolved || 0;
+      const recentSubmissions: any[] = data.recentSubmissions || [];
+
+      const seenTitles = new Set<string>();
+      const todaySubmissions: { title: string; titleSlug: string; timestamp: string }[] = [];
+
+      for (const sub of recentSubmissions) {
+        const subTime = parseInt(sub.timestamp || Math.floor(Date.now() / 1000).toString(), 10);
+        if (subTime >= startOfToday && !seenTitles.has(sub.title)) {
+          seenTitles.add(sub.title);
+          todaySubmissions.push({
+            title: sub.title,
+            titleSlug: sub.titleSlug || sub.title.toLowerCase().replace(/\s+/g, "-"),
+            timestamp: sub.timestamp || Math.floor(Date.now() / 1000).toString(),
+          });
+        }
+      }
+
+      return {
+        solvedToday: todaySubmissions.length,
+        totalSolved,
+        recentSubmissionsToday: todaySubmissions,
+        isVerified: true,
+      };
+    }
+  } catch (err) {
+    console.warn("LeetCode REST proxy fallback warning:", err);
+  }
+
+  return null;
 }
 
 /**
@@ -431,7 +469,7 @@ export async function fetchGitHubRepositories(
         headers: {
           Authorization: `Bearer ${token.trim()}`,
           Accept: "application/vnd.github.v3+json",
-          "User-Agent": "FocusTrack-App",
+          "User-Agent": "KeepMyTrack-App",
         },
       }
     );

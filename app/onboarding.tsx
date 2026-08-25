@@ -51,13 +51,18 @@ export default function OnboardingScreen() {
   const handleFinish = async () => {
     if (!name.trim()) return;
     setIsSubmitting(true);
-    await completeOnboarding({
-      userName: name,
-      userFocus: focus,
-      avatarUri: avatarUri,
-    });
-    setIsSubmitting(false);
-    router.replace("/(tabs)/today");
+    try {
+      await completeOnboarding({
+        userName: name,
+        userFocus: focus,
+        avatarUri: avatarUri,
+      });
+    } catch (e) {
+      console.warn("Onboarding finish error:", e);
+    } finally {
+      setIsSubmitting(false);
+      router.replace("/(tabs)/today");
+    }
   };
 
   return (
@@ -81,7 +86,7 @@ export default function OnboardingScreen() {
               className="text-3xl font-bold text-slate-900 text-center"
               style={{ fontFamily: "SpaceGrotesk_700Bold" }}
             >
-              Welcome to FocusTrack
+              Welcome to KeepMyTrack
             </Text>
             <Text
               className="mt-1.5 text-xs text-slate-500 text-center px-4 font-medium"
@@ -161,7 +166,7 @@ export default function OnboardingScreen() {
             <Pressable
               onPress={handleFinish}
               disabled={!name.trim() || isSubmitting}
-              className={`mt-6 h-13 flex-row items-center justify-center rounded-2xl shadow-md ${
+              className={`mt-6 h-14 flex-row items-center justify-center rounded-2xl shadow-md ${
                 name.trim() ? "bg-indigo-600 active:bg-indigo-700 shadow-indigo-500/20" : "bg-slate-200"
               }`}
             >

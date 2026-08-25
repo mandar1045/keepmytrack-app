@@ -1,0 +1,33 @@
+{
+  "appId": "com.keepmytrack.desktop",
+  "productName": "KeepMyTrack",
+  "copyright": "Copyright © 2026 Mandar",
+  "main": "electron/main.js",
+  "directories": {
+    "output": "dist-electron",
+    "buildResources": "assets"
+  },
+  "files": [
+    "electron/**/*",
+    "dist/**/*",
+    "assets/**/*",
+    "package.json"
+  ],
+  "linux": {
+    "target": [
+      "AppImage",
+      "tar.gz"
+    ],
+    "category": "Utility",
+    "icon": "assets/icon.png",
+    "synopsis": "Personal Work, Task & Study Tracker",
+    "description": "KeepMyTrack — Arch Linux Desktop Application for personal tasks, study timer, work sessions, and productivity analytics.",
+    "desktop": {
+      "Name": "KeepMyTrack",
+      "Comment": "KeepMyTrack — Personal Work, Task & Study Tracker",
+      "Categories": "Utility;Office;ProjectManagement;",
+      "Terminal": false,
+      "StartupWMClass": "KeepMyTrack"
+    }
+  }
+}

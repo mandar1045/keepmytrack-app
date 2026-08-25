@@ -12,8 +12,8 @@ import { Ionicons } from "@expo/vector-icons";
 import * as Crypto from "expo-crypto";
 import { useTaskStore } from "../../store/taskStore";
 import { useProjectStore } from "../../store/projectStore";
-import { db } from "../../db/client";
-import { studySessions } from "../../db/schema";
+import { auth, db as firestoreDb } from "../../lib/firebase";
+import { collection, doc, getDocs, setDoc } from "firebase/firestore";
 import PomodoroTimer from "../../components/study/PomodoroTimer";
 import WeeklyMinutesChart from "../../components/study/WeeklyMinutesChart";
 import TaskRow from "../../components/task/TaskRow";
@@ -41,7 +41,11 @@ export default function StudyScreen() {
 
   const loadWeeklyData = useCallback(async () => {
     try {
-      const sessions = await db.select().from(studySessions);
+      const user = auth.currentUser;
+      if (!user) return;
+      const snapshot = await getDocs(collection(firestoreDb, 'users', user.uid, 'studySessions'));
+      const sessions = snapshot.docs.map(d => d.data() as { startedAt: string, durationMinutes: number });
+
       const now = new Date();
       const weekStart = new Date(now);
       weekStart.setDate(now.getDate() - now.getDay() + 1);
@@ -85,13 +89,17 @@ export default function StudyScreen() {
     if (!selectedSubject) return;
 
     const now = new Date().toISOString();
-    await db.insert(studySessions).values({
-      id: Crypto.randomUUID(),
-      projectId: selectedSubject.id,
-      startedAt: now,
-      endedAt: now,
-      durationMinutes,
-    });
+    const user = auth.currentUser;
+    if (user) {
+      const sessionId = Crypto.randomUUID();
+      await setDoc(doc(firestoreDb, 'users', user.uid, 'studySessions', sessionId), {
+        id: sessionId,
+        projectId: selectedSubject.id,
+        startedAt: now,
+        endedAt: now,
+        durationMinutes,
+      });
+    }
 
     setTimerVisible(false);
     setSelectedSubject(null);
