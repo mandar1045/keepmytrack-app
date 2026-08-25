@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import {
   View,
   Text,
@@ -11,6 +11,8 @@ import { Ionicons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import { colors, laneColors, laneBgLight, type Lane } from "../../theme/tokens";
 import type { Task } from "../../db/schema";
+import { useIntegrationStore } from "../../store/integrationStore";
+import { useTaskStore } from "../../store/taskStore";
 
 interface TaskRowProps {
   task: Task;
@@ -31,6 +33,7 @@ export default function TaskRow({
   const strikeAnim = useRef(new Animated.Value(0)).current;
   const translateX = useRef(new Animated.Value(0)).current;
   const isCompleting = useRef(false);
+  const [isSyncing, setIsSyncing] = useState(false);
 
   const laneColor = task.lane
     ? laneColors[task.lane as Lane]
@@ -75,12 +78,65 @@ export default function TaskRow({
     return d.toLocaleDateString([], { month: "short", day: "numeric" });
   };
 
+  const handleManualSync = async () => {
+    if (isSyncing) return;
+    setIsSyncing(true);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+
+    try {
+      const { syncNow } = useIntegrationStore.getState();
+      await syncNow();
+      const updatedTask = useTaskStore.getState().tasks.find((t) => t.id === task.id);
+
+      if (updatedTask?.status === "done") {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        Alert.alert(
+          "🎉 Sync Successful!",
+          `Activity verified for "${task.title}". Task marked completed!`
+        );
+      } else {
+        const repoName = task.githubRepo || "target repository";
+        Alert.alert(
+          "🔄 Task Sync Checked",
+          `Checked GitHub/LeetCode for "${task.title}".\n\nNo new commits/solves detected today for ${repoName}.\n\nIf you pushed changes, verify the push succeeded on GitHub!`,
+          [
+            { text: "OK" },
+            {
+              text: "Force Complete Task",
+              style: "destructive",
+              onPress: () => onComplete(task.id),
+            },
+          ]
+        );
+      }
+    } catch (err) {
+      Alert.alert("Sync Warning", "Could not check integration activity right now.");
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
   const handleComplete = () => {
     if (isAutoTracked && task.status !== "done") {
       Alert.alert(
-        "⚡ Auto-Tracked Task",
-        "Manual completion is disabled for this task. It will automatically complete when your LeetCode problem or GitHub push is detected!",
-        [{ text: "OK" }]
+        "⚡ Task Sync Options",
+        `Select action for "${task.title}":`,
+        [
+          {
+            text: isSyncing ? "Syncing..." : "🔄 Sync Now",
+            onPress: handleManualSync,
+          },
+          {
+            text: "✓ Force Complete",
+            onPress: () => {
+              if (isCompleting.current) return;
+              isCompleting.current = true;
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              onComplete(task.id);
+            },
+          },
+          { text: "Cancel", style: "cancel" },
+        ]
       );
       return;
     }
@@ -324,6 +380,26 @@ export default function TaskRow({
               )}
             </View>
           </View>
+
+          {/* Dedicated Manual Sync Button for Auto-Tracked Pending Tasks */}
+          {isAutoTracked && task.status !== "done" && (
+            <Pressable
+              onPress={(e) => {
+                e.stopPropagation();
+                handleManualSync();
+              }}
+              disabled={isSyncing}
+              className="mr-2 flex-row items-center gap-1 rounded-lg bg-amber-500 border border-amber-600 px-2.5 py-1 shadow-sm active:bg-amber-600"
+            >
+              <Ionicons name="sync" size={12} color="#FFFFFF" />
+              <Text
+                className="text-[11px] font-bold text-white"
+                style={{ fontFamily: "Inter_600SemiBold" }}
+              >
+                {isSyncing ? "Syncing..." : "Sync"}
+              </Text>
+            </Pressable>
+          )}
 
           {/* Chevron / Indicator */}
           <Ionicons name="chevron-forward" size={16} color="#CBD5E1" />

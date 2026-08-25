@@ -69,6 +69,7 @@ export default function TaskDetailScreen() {
   );
   const [userRepos, setUserRepos] = useState<GitHubRepoItem[]>([]);
   const { githubToken } = useIntegrationStore();
+  const [isSyncing, setIsSyncing] = useState(false);
 
   useEffect(() => {
     if (githubToken) {
@@ -94,6 +95,47 @@ export default function TaskDetailScreen() {
 
     return () => clearTimeout(timeout);
   }, [title, notes, lane, status, priority, projectId, recurrence, githubRepo]);
+
+  const handleManualSync = async () => {
+    if (isSyncing) return;
+    setIsSyncing(true);
+
+    try {
+      const { syncNow } = useIntegrationStore.getState();
+      await syncNow();
+      const updatedTask = useTaskStore.getState().tasks.find((t) => t.id === id);
+
+      if (updatedTask?.status === "done") {
+        setStatus("done");
+        Alert.alert(
+          "🎉 Sync Successful!",
+          `Activity detected for "${updatedTask.title}". Task marked completed!`,
+          [{ text: "Great!", onPress: () => router.back() }]
+        );
+      } else {
+        const repoName = githubRepo || task?.githubRepo || "target repository";
+        Alert.alert(
+          "🔄 Task Sync Checked",
+          `Checked integration activity for "${task?.title}".\n\nNo new commits/solves detected today for ${repoName}.\n\nIf you pushed changes, verify the push succeeded on GitHub!`,
+          [
+            { text: "OK" },
+            {
+              text: "Force Complete Task",
+              style: "destructive",
+              onPress: async () => {
+                await completeTask(id!);
+                router.back();
+              },
+            },
+          ]
+        );
+      }
+    } catch (e) {
+      Alert.alert("Sync Warning", "Could not check integration activity right now.");
+    } finally {
+      setIsSyncing(false);
+    }
+  };
 
   const handleDelete = () => {
     setDeleteModalVisible(true);
@@ -164,18 +206,34 @@ export default function TaskDetailScreen() {
             (task?.title || "").toLowerCase().includes("leetcode") ||
             (task?.title || "").toLowerCase().includes("google fit")
           ) && status !== "done" ? (
-            <Pressable
-              onPress={handleToggleComplete}
-              className="h-9 flex-row items-center gap-1.5 rounded-full px-3.5 bg-amber-50 border border-amber-200 shadow-sm"
-            >
-              <Ionicons name="sync" size={14} color="#D97706" />
-              <Text
-                className="text-xs font-semibold text-amber-700"
-                style={{ fontFamily: "Inter_600SemiBold" }}
+            <View className="flex-row items-center gap-1.5">
+              <Pressable
+                onPress={handleManualSync}
+                disabled={isSyncing}
+                className="h-9 flex-row items-center gap-1.5 rounded-full px-3.5 bg-amber-500 border border-amber-600 shadow-sm active:bg-amber-600"
               >
-                Auto-Sync Active
-              </Text>
-            </Pressable>
+                <Ionicons name="sync" size={14} color="#FFFFFF" />
+                <Text
+                  className="text-xs font-bold text-white"
+                  style={{ fontFamily: "Inter_600SemiBold" }}
+                >
+                  {isSyncing ? "Syncing..." : "Sync Task Now"}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={handleToggleComplete}
+                className="h-9 flex-row items-center gap-1 rounded-full px-3 bg-slate-100 border border-slate-200 shadow-sm active:bg-slate-200"
+              >
+                <Ionicons name="checkmark-sharp" size={14} color="#475569" />
+                <Text
+                  className="text-xs font-semibold text-slate-700"
+                  style={{ fontFamily: "Inter_600SemiBold" }}
+                >
+                  Force Complete
+                </Text>
+              </Pressable>
+            </View>
           ) : (
             <Pressable
               onPress={handleToggleComplete}
@@ -318,14 +376,37 @@ export default function TaskDetailScreen() {
                 (task?.title || "").toLowerCase().includes("github") ||
                 (task?.title || "").toLowerCase().includes("leetcode")
               ) && status !== "done" && (
-                <View className="rounded-xl border border-amber-200/80 bg-amber-50 p-2.5 flex-row items-center gap-2">
-                  <Ionicons name="sync" size={16} color="#D97706" />
-                  <Text
-                    className="flex-1 text-[11px] font-medium text-amber-800"
-                    style={{ fontFamily: "Inter_500Medium" }}
-                  >
-                    ⚡ Auto-Sync Active: Manual completion disabled. Completes automatically when activity is detected.
-                  </Text>
+                <View className="rounded-xl border border-amber-200 bg-amber-50 p-3 flex-col gap-2">
+                  <View className="flex-row items-center gap-2">
+                    <Ionicons name="sync" size={16} color="#D97706" />
+                    <Text
+                      className="flex-1 text-[11px] font-medium text-amber-800"
+                      style={{ fontFamily: "Inter_500Medium" }}
+                    >
+                      ⚡ Integrated Task: Auto-sync checks GitHub/LeetCode, or trigger manual sync below.
+                    </Text>
+                  </View>
+                  <View className="flex-row gap-2 justify-end pt-1">
+                    <Pressable
+                      onPress={handleManualSync}
+                      disabled={isSyncing}
+                      className="rounded-lg bg-amber-500 px-3 py-1.5 flex-row items-center gap-1 active:bg-amber-600 shadow-sm"
+                    >
+                      <Ionicons name="sync" size={12} color="#FFFFFF" />
+                      <Text className="text-[11px] font-bold text-white" style={{ fontFamily: "Inter_600SemiBold" }}>
+                        {isSyncing ? "Syncing..." : "Sync Task Now"}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={handleToggleComplete}
+                      className="rounded-lg bg-slate-200 px-3 py-1.5 flex-row items-center gap-1 active:bg-slate-300"
+                    >
+                      <Ionicons name="checkmark-sharp" size={12} color="#334155" />
+                      <Text className="text-[11px] font-semibold text-slate-700" style={{ fontFamily: "Inter_600SemiBold" }}>
+                        Force Complete
+                      </Text>
+                    </Pressable>
+                  </View>
                 </View>
               )}
 
