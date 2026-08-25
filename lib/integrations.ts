@@ -495,14 +495,25 @@ export async function fetchGitHubRepositories(
  * Check if commits were pushed specifically to target repo today
  */
 export async function checkGitHubCommitsForRepoToday(
-  token: string,
-  repoFullName: string
+  token: string | null | undefined,
+  repoFullName: string,
+  defaultUsername?: string
 ): Promise<{ pushedToday: boolean; commitsCount: number }> {
-  if (!token || !token.trim() || !repoFullName || !repoFullName.trim()) {
+  if (!repoFullName || !repoFullName.trim()) {
     return { pushedToday: false, commitsCount: 0 };
   }
 
   try {
+    let cleanRepo = repoFullName.trim();
+    if (!cleanRepo.includes("/") && defaultUsername && defaultUsername.trim()) {
+      cleanRepo = `${defaultUsername.trim()}/${cleanRepo}`;
+    }
+
+    const formattedPath = cleanRepo
+      .split("/")
+      .map((part) => encodeURIComponent(part))
+      .join("/");
+
     const now = new Date();
     const startOfToday = new Date(
       now.getFullYear(),
@@ -510,17 +521,18 @@ export async function checkGitHubCommitsForRepoToday(
       now.getDate()
     ).toISOString();
 
+    const headers: Record<string, string> = {
+      Accept: "application/vnd.github.v3+json",
+      "User-Agent": "KeepMyTrack-App",
+    };
+
+    if (token && token.trim()) {
+      headers["Authorization"] = `Bearer ${token.trim()}`;
+    }
+
     const response = await fetch(
-      `https://api.github.com/repos/${encodeURIComponent(
-        repoFullName.trim()
-      )}/commits?since=${startOfToday}`,
-      {
-        headers: {
-          Authorization: `Bearer ${token.trim()}`,
-          Accept: "application/vnd.github.v3+json",
-          "User-Agent": "FocusTrack-App",
-        },
-      }
+      `https://api.github.com/repos/${formattedPath}/commits?since=${startOfToday}`,
+      { headers }
     );
 
     if (!response.ok) return { pushedToday: false, commitsCount: 0 };

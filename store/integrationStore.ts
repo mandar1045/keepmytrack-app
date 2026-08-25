@@ -387,8 +387,9 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
         }
 
         // B. GitHub Code / Commit Tasks
+        const isGhAvailable = Boolean(githubToken.trim()) || Boolean(githubUsername.trim()) || ghValid;
         if (
-          isGhConnected && (
+          (isGhAvailable || Boolean(task.githubRepo)) && (
           fullText.includes("github") ||
           fullText.includes("commit") ||
           fullText.includes("code") ||
@@ -399,8 +400,8 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
           const target = extractTargetNumber(task.title || "");
 
           // Priority 1: Specific Selected Repository Auto-Sync
-          if (task.githubRepo && githubToken.trim()) {
-            const repoRes = await checkGitHubCommitsForRepoToday(githubToken, task.githubRepo);
+          if (task.githubRepo) {
+            const repoRes = await checkGitHubCommitsForRepoToday(githubToken, task.githubRepo, githubUsername);
             if (repoRes.pushedToday) {
               const currentSubtasks: SubtaskItem[] = JSON.parse(task.subtasks ?? "[]");
               const updatedSubtasks = [...currentSubtasks];
@@ -417,7 +418,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
                 });
               }
 
-              const statusNote = `🐙 Verified GitHub Repo (${task.githubRepo}): ${repoRes.commitsCount} commits today`;
+              const statusNote = `🐙 Verified GitHub Repo (${task.githubRepo}): ${repoRes.commitsCount} commit${repoRes.commitsCount > 1 ? "s" : ""} today`;
 
               await updateTask(task.id, {
                 subtasks: JSON.stringify(updatedSubtasks),
