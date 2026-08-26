@@ -24,6 +24,7 @@ export interface Task {
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
+  isDeleted?: boolean;
 }
 
 export type NewTask = Omit<Task, "">; // for simplicity, NewTask can be same as Task but maybe with optional properties. Since we pass full objects to Firestore, let's keep it same.

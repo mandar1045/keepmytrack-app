@@ -44,7 +44,7 @@ export default function CreateTaskScreen() {
   const [notes, setNotes] = useState("");
   const [lane, setLane] = useState<Lane | null>("daily");
   const [priority, setPriority] = useState<"high" | "medium" | "low">("medium");
-  const [recurrenceRule, setRecurrenceRule] = useState<string | null>("daily");
+  const [recurrenceRule, setRecurrenceRule] = useState<string | null>(null);
 
   // GitHub Specific State
   const [selectedRepo, setSelectedRepo] = useState<string | null>(null);

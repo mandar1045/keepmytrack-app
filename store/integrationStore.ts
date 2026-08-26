@@ -14,13 +14,18 @@ import {
   getGitHubToken,
   saveGoogleFitToken,
   getGoogleFitToken,
+  saveNotionToken,
+  getNotionToken,
   authenticateGitHubToken,
   verifyLeetCodeOwnership,
+  authenticateNotionToken,
+  syncNotionChecklist,
   isAuthValidFor30Days,
   checkGitHubCommitsForRepoToday,
   type LeetCodeStats,
   type GitHubStats,
   type GoogleFitStats,
+  type NotionStats,
 } from "../lib/integrations";
 import { sendImmediateNotification } from "../lib/notifications";
 import { useTaskStore } from "./taskStore";
@@ -41,6 +46,12 @@ interface IntegrationState {
   googleFitAuthenticated: boolean;
   googleFitAuthenticatedAt: string | null;
 
+  notionToken: string;
+  notionTargetId: string;
+  notionAuthenticated: boolean;
+  notionAuthenticatedAt: string | null;
+  notionStats: NotionStats | null;
+
   isSyncing: boolean;
   lastSyncTime: string | null;
   leetcodeStats: LeetCodeStats | null;
@@ -55,13 +66,18 @@ interface IntegrationState {
     githubUsername?: string;
     githubToken?: string;
     googleFitToken?: string;
+    notionToken?: string;
+    notionTargetId?: string;
   }) => Promise<void>;
   verifyLeetCodeBio: () => Promise<{ verified: boolean; message: string }>;
   authenticateGitHub: (token: string) => Promise<{ valid: boolean; username: string | null; error?: string }>;
   authenticateGoogleFit: (token: string) => Promise<{ valid: boolean; message: string }>;
+  authenticateNotion: (token: string, targetId: string) => Promise<{ valid: boolean; botName?: string; workspaceName?: string; error?: string }>;
+  setNotionTargetId: (targetId: string) => Promise<void>;
   disconnectLeetCode: () => Promise<void>;
   disconnectGitHub: () => Promise<void>;
   disconnectGoogleFit: () => Promise<void>;
+  disconnectNotion: () => Promise<void>;
   syncNow: () => Promise<{ leetcodeSolved: number; githubCommits: number; activeMinutes: number }>;
   startAutoSync: () => void;
 }
@@ -91,6 +107,12 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
   googleFitAuthenticated: false,
   googleFitAuthenticatedAt: null,
 
+  notionToken: "",
+  notionTargetId: "",
+  notionAuthenticated: false,
+  notionAuthenticatedAt: null,
+  notionStats: null,
+
   isSyncing: false,
   lastSyncTime: null,
   leetcodeStats: null,
@@ -102,6 +124,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
     try {
       const storedGhToken = await getGitHubToken();
       const storedGfToken = await getGoogleFitToken();
+      const storedNotionToken = await getNotionToken();
       const json = await AsyncStorage.getItem(STORAGE_KEY);
 
       if (json) {
@@ -109,6 +132,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
         const lcValid = isAuthValidFor30Days(parsed.leetcodeVerifiedAt).isValid;
         const ghValid = isAuthValidFor30Days(parsed.githubAuthenticatedAt).isValid;
         const gfValid = isAuthValidFor30Days(parsed.googleFitAuthenticatedAt).isValid;
+        const notionValid = isAuthValidFor30Days(parsed.notionAuthenticatedAt).isValid;
 
         set({
           leetcodeUsername: parsed.leetcodeUsername || "",
@@ -124,6 +148,11 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
           googleFitToken: storedGfToken || "",
           googleFitAuthenticated: gfValid && Boolean(storedGfToken),
           googleFitAuthenticatedAt: parsed.googleFitAuthenticatedAt || null,
+
+          notionToken: storedNotionToken || "",
+          notionTargetId: parsed.notionTargetId || "",
+          notionAuthenticated: notionValid && Boolean(storedNotionToken),
+          notionAuthenticatedAt: parsed.notionAuthenticatedAt || null,
         });
       }
 
@@ -142,9 +171,11 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
             const lcValid = isAuthValidFor30Days(data.leetcodeVerifiedAt).isValid;
             const ghValid = isAuthValidFor30Days(data.githubAuthenticatedAt).isValid;
             const gfValid = isAuthValidFor30Days(data.googleFitAuthenticatedAt).isValid;
+            const notionValid = isAuthValidFor30Days(data.notionAuthenticatedAt).isValid;
 
             if (data.githubToken) await saveGitHubToken(data.githubToken);
             if (data.googleFitToken) await saveGoogleFitToken(data.googleFitToken);
+            if (data.notionToken) await saveNotionToken(data.notionToken);
 
             set({
               leetcodeUsername: data.leetcodeUsername || get().leetcodeUsername,
@@ -160,6 +191,11 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
               googleFitToken: data.googleFitToken || get().googleFitToken,
               googleFitAuthenticated: gfValid && Boolean(data.googleFitToken || get().googleFitToken),
               googleFitAuthenticatedAt: data.googleFitAuthenticatedAt || get().googleFitAuthenticatedAt,
+
+              notionToken: data.notionToken || get().notionToken,
+              notionTargetId: data.notionTargetId || get().notionTargetId,
+              notionAuthenticated: notionValid && Boolean(data.notionToken || get().notionToken),
+              notionAuthenticatedAt: data.notionAuthenticatedAt || get().notionAuthenticatedAt,
             });
           }
         });
@@ -173,6 +209,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
     const nextState = {
       leetcodeUsername: patch.leetcodeUsername ?? get().leetcodeUsername,
       githubUsername: patch.githubUsername ?? get().githubUsername,
+      notionTargetId: patch.notionTargetId ?? get().notionTargetId,
       leetcodeVerified:
         patch.leetcodeUsername !== undefined && patch.leetcodeUsername !== get().leetcodeUsername
           ? false
@@ -191,6 +228,9 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
       githubAuthenticatedAt: get().githubAuthenticatedAt,
       googleFitToken: get().googleFitToken,
       googleFitAuthenticatedAt: get().googleFitAuthenticatedAt,
+      notionToken: patch.notionToken ?? get().notionToken,
+      notionTargetId: nextState.notionTargetId,
+      notionAuthenticatedAt: get().notionAuthenticatedAt,
     };
 
     try {
@@ -279,6 +319,45 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
     await get().setConfig({ googleFitToken: "" });
   },
 
+  authenticateNotion: async (token, targetId) => {
+    const res = await authenticateNotionToken(token);
+    if (res.valid) {
+      const nowISO = new Date().toISOString();
+      await saveNotionToken(token);
+      set({
+        notionToken: token,
+        notionTargetId: targetId.trim(),
+        notionAuthenticated: true,
+        notionAuthenticatedAt: nowISO,
+        notionStats: {
+          workspaceName: res.workspaceName,
+          botName: res.botName,
+          updatedChecklistItems: 0,
+          isAuthenticated: true,
+        },
+      });
+      await get().setConfig({ notionToken: token, notionTargetId: targetId.trim() });
+    }
+    return res;
+  },
+
+  setNotionTargetId: async (targetId) => {
+    set({ notionTargetId: targetId.trim() });
+    await get().setConfig({ notionTargetId: targetId.trim() });
+  },
+
+  disconnectNotion: async () => {
+    await saveNotionToken("");
+    set({
+      notionToken: "",
+      notionTargetId: "",
+      notionAuthenticated: false,
+      notionAuthenticatedAt: null,
+      notionStats: null,
+    });
+    await get().setConfig({ notionToken: "", notionTargetId: "" });
+  },
+
   syncNow: async () => {
     const {
       leetcodeUsername,
@@ -339,8 +418,31 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
       // 4. Smart Task Auto-Matching & Subtask Auto-Population
       const { tasks, completeTask, updateTask } = useTaskStore.getState();
 
+      const now = new Date();
+      const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+
+      const isTaskEligibleForSyncToday = (t: any): boolean => {
+        if (!t || t.status === "done" || t.status === "failed" || t.isDeleted) return false;
+        // Never sync or auto-complete future scheduled tasks (e.g. tomorrow's recurring instance)
+        if (t.dueAt) {
+          const due = new Date(t.dueAt);
+          if (!isNaN(due.getTime()) && due > endOfToday) {
+            return false;
+          }
+        }
+        if (t.createdAt) {
+          const created = new Date(t.createdAt);
+          if (!isNaN(created.getTime()) && created > endOfToday) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const processedTaskIds = new Set<string>();
+
       for (const task of tasks) {
-        if (!task || task.status === "done") continue;
+        if (!isTaskEligibleForSyncToday(task) || processedTaskIds.has(task.id)) continue;
 
         const lowerTitle = (task.title || "").toLowerCase();
         const lowerNotes = (task.notes || "").toLowerCase();
@@ -374,6 +476,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
             const statusNote = `⚡ Authenticated LeetCode: ${lcSolved}/${target} problems solved today`;
 
             if (addedNew || lcSolved >= target) {
+              processedTaskIds.add(task.id);
               await updateTask(task.id, {
                 subtasks: JSON.stringify(updatedSubtasks),
                 notes: statusNote,
@@ -403,6 +506,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
           if (task.githubRepo) {
             const repoRes = await checkGitHubCommitsForRepoToday(githubToken, task.githubRepo, githubUsername);
             if (repoRes.pushedToday) {
+              processedTaskIds.add(task.id);
               const currentSubtasks: SubtaskItem[] = JSON.parse(task.subtasks ?? "[]");
               const updatedSubtasks = [...currentSubtasks];
               const itemTitle = `Pushed updates to ${task.githubRepo}`;
@@ -452,6 +556,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
             const statusNote = `🐙 Authenticated GitHub: ${ghCommits}/${target} commits today`;
 
             if (addedNew || ghCommits >= target) {
+              processedTaskIds.add(task.id);
               await updateTask(task.id, {
                 subtasks: JSON.stringify(updatedSubtasks),
                 notes: statusNote,
@@ -501,6 +606,7 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
             const statusNote = `🏃 Authenticated Google Fit: ${gfActiveMinutes}/${targetMinutes} mins active today`;
 
             if (addedNew || (targetMinutes > 0 && gfActiveMinutes >= targetMinutes)) {
+              processedTaskIds.add(task.id);
               await updateTask(task.id, {
                 subtasks: JSON.stringify(updatedSubtasks),
                 notes: statusNote,
@@ -564,6 +670,54 @@ export const useIntegrationStore = create<IntegrationState>((set, get) => ({
           );
           if (newTask && newTask.id) {
             await useTaskStore.getState().completeTask(newTask.id);
+          }
+        }
+      }
+
+      // 6. Notion Real-Time Checklist Sync
+      const { notionToken, notionTargetId, notionAuthenticatedAt } = get();
+      const notionValid = isAuthValidFor30Days(notionAuthenticatedAt).isValid;
+      if (notionToken.trim() && notionTargetId.trim() && notionValid) {
+        const completedTitles: string[] = [];
+
+        if (lcStats && lcStats.recentSubmissionsToday) {
+          for (const sub of lcStats.recentSubmissionsToday) {
+            if (sub.title) {
+              completedTitles.push(sub.title);
+              completedTitles.push(`LeetCode: ${sub.title}`);
+            }
+          }
+        }
+
+        const allTasks = useTaskStore.getState().tasks;
+        for (const t of allTasks) {
+          if (t) {
+            if (t.status === "done" && t.title) {
+              completedTitles.push(t.title);
+            }
+            try {
+              const subtasks: SubtaskItem[] = JSON.parse(t.subtasks || "[]");
+              for (const sub of subtasks) {
+                if (sub && sub.completed && sub.title) {
+                  completedTitles.push(sub.title);
+                  if (sub.title.startsWith("LeetCode: ")) {
+                    completedTitles.push(sub.title.replace("LeetCode: ", ""));
+                  }
+                }
+              }
+            } catch (err) {}
+          }
+        }
+
+        if (completedTitles.length > 0) {
+          const notionRes = await syncNotionChecklist(notionToken, notionTargetId, completedTitles);
+          if (notionRes.updatedCount > 0) {
+            set({
+              notionStats: {
+                updatedChecklistItems: (get().notionStats?.updatedChecklistItems || 0) + notionRes.updatedCount,
+                isAuthenticated: true,
+              },
+            });
           }
         }
       }

@@ -549,3 +549,339 @@ export async function checkGitHubCommitsForRepoToday(
   }
 }
 
+// ─── Notion API Integration ──────────────────────────────────────────────────
+
+const NOTION_TOKEN_KEY = "focustrack_notion_token";
+
+export interface NotionStats {
+  workspaceName?: string;
+  botName?: string;
+  targetName?: string;
+  updatedChecklistItems: number;
+  isAuthenticated: boolean;
+}
+
+export interface NotionTargetItem {
+  id: string;
+  title: string;
+  type: "database" | "page";
+}
+
+/**
+ * Save & Get Secure Notion Hardware Encrypted Token
+ */
+export async function saveNotionToken(token: string): Promise<void> {
+  if (Platform.OS === "web") {
+    localStorage.setItem(NOTION_TOKEN_KEY, token);
+  } else {
+    await SecureStore.setItemAsync(NOTION_TOKEN_KEY, token);
+  }
+}
+
+export async function getNotionToken(): Promise<string | null> {
+  if (Platform.OS === "web") {
+    return localStorage.getItem(NOTION_TOKEN_KEY);
+  }
+  return await SecureStore.getItemAsync(NOTION_TOKEN_KEY);
+}
+
+export function isElectronDesktop(): boolean {
+  return typeof window !== "undefined" && Boolean((window as any).electronDesktop?.isDesktop);
+}
+
+/**
+ * Extract clean Notion Token (ntn_... or secret_...) and Target ID from raw user input or full Notion URLs
+ */
+export function extractCleanNotionToken(raw: string): string {
+  if (!raw) return "";
+  const match = raw.match(/(ntn_[a-zA-Z0-9_-]+|secret_[a-zA-Z0-9_-]+)/);
+  return match ? match[1] : raw.trim();
+}
+
+export function extractCleanNotionTargetId(raw: string): string {
+  if (!raw) return "";
+  const match = raw.match(/([a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i);
+  return match ? match[1].replace(/-/g, "") : raw.trim().replace(/-/g, "");
+}
+
+/**
+ * Helper fetch wrapper for Notion API that handles Web CORS fallback gracefully
+ */
+async function notionFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  const fullUrl = url.startsWith("http") ? url : `https://api.notion.com${url}`;
+
+  // 1. Electron Desktop Native IPC Bridge (Bypasses browser CORS completely)
+  if (isElectronDesktop()) {
+    try {
+      const ipcRes = await (window as any).electronDesktop.notionApi({
+        url: fullUrl,
+        method: options.method || "GET",
+        headers: options.headers || {},
+        body: options.body,
+      });
+
+      return new Response(JSON.stringify(ipcRes.data || { error: ipcRes.error }), {
+        status: ipcRes.status || (ipcRes.ok ? 200 : 400),
+        headers: { "Content-Type": "application/json" },
+      });
+    } catch (ipcErr: any) {
+      console.warn("Electron Notion IPC error, attempting direct fetch fallback:", ipcErr);
+    }
+  }
+
+  // 2. Direct Fetch (Mobile Android/iOS Expo Go)
+  try {
+    const res = await fetch(fullUrl, options);
+    return res;
+  } catch (e: any) {
+    if (Platform.OS === "web") {
+      const proxies = [
+        `https://corsproxy.io/?${encodeURIComponent(fullUrl)}`,
+        `https://api.allorigins.win/raw?url=${encodeURIComponent(fullUrl)}`,
+      ];
+
+      for (const proxyUrl of proxies) {
+        try {
+          const proxyRes = await fetch(proxyUrl, options);
+          if (proxyRes && (proxyRes.ok || proxyRes.status === 400 || proxyRes.status === 401)) {
+            return proxyRes;
+          }
+        } catch (proxyErr) {
+          // ignore
+        }
+      }
+    }
+    throw e;
+  }
+}
+
+/**
+ * Authenticate Notion Token against Notion REST API
+ */
+export async function authenticateNotionToken(
+  token: string
+): Promise<{ valid: boolean; botName?: string; workspaceName?: string; error?: string }> {
+  const cleanToken = extractCleanNotionToken(token);
+  if (!cleanToken) return { valid: false, error: "Token cannot be empty" };
+
+  try {
+    const response = await notionFetch("/v1/users/me", {
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+        "Notion-Version": "2022-06-28",
+      },
+    });
+
+    if (!response.ok) {
+      return { valid: false, error: "Invalid Notion Token or unauthorized. Ensure your integration token is correct." };
+    }
+
+    const data = await response.json();
+    const botName = data?.name || data?.bot?.workspace_name || "Notion Integration";
+    const workspaceName = data?.bot?.workspace_name || "Workspace";
+    return { valid: true, botName, workspaceName };
+  } catch (e: any) {
+    if (Platform.OS === "web" && !isElectronDesktop()) {
+      return {
+        valid: false,
+        error: "Browser CORS Notice: Notion API blocks direct browser requests from localhost. Open KeepMyTrack in Expo Go Mobile app or Desktop app for direct sync!",
+      };
+    }
+    return { valid: false, error: e.message || "Network error connecting to Notion API" };
+  }
+}
+
+/**
+ * Fetch user's accessible Notion Databases and Pages
+ */
+export async function fetchNotionTargets(
+  token: string
+): Promise<NotionTargetItem[]> {
+  const cleanToken = extractCleanNotionToken(token);
+  if (!cleanToken) return [];
+
+  try {
+    const response = await notionFetch("/v1/search", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+        "Notion-Version": "2022-06-28",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        page_size: 20,
+        sort: { direction: "descending", timestamp: "last_edited_time" },
+      }),
+    });
+
+    if (!response.ok) return [];
+
+    const data = await response.json();
+    const results: NotionTargetItem[] = [];
+
+    for (const item of data.results || []) {
+      let title = "Untitled";
+      if (item.object === "database") {
+        if (item.title && item.title.length > 0) {
+          title = item.title.map((t: any) => t.plain_text).join("") || "Database";
+        }
+        results.push({ id: item.id.replace(/-/g, ""), title: `📁 Database: ${title}`, type: "database" });
+      } else if (item.object === "page") {
+        const titleProp = Object.values(item.properties || {}).find((p: any) => p.type === "title") as any;
+        if (titleProp && titleProp.title && titleProp.title.length > 0) {
+          title = titleProp.title.map((t: any) => t.plain_text).join("");
+        }
+        results.push({ id: item.id.replace(/-/g, ""), title: `📄 Page: ${title}`, type: "page" });
+      }
+    }
+
+    return results;
+  } catch (e) {
+    console.warn("Failed to fetch Notion targets:", e);
+    return [];
+  }
+}
+
+/**
+ * Update Notion checklist database pages or to_do blocks matching solved question titles.
+ */
+export async function syncNotionChecklist(
+  token: string,
+  targetId: string,
+  completedTitles: string[]
+): Promise<{ updatedCount: number; updatedItems: string[] }> {
+  const cleanToken = extractCleanNotionToken(token);
+  const cleanTargetId = extractCleanNotionTargetId(targetId);
+
+  if (!cleanToken || !cleanTargetId || completedTitles.length === 0) {
+    return { updatedCount: 0, updatedItems: [] };
+  }
+  const updatedItems: string[] = [];
+
+  const normalize = (str: string) => str.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+  // Try 1: Query as Notion Database
+  try {
+    const dbRes = await notionFetch(`/v1/databases/${cleanTargetId}/query`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+        "Notion-Version": "2022-06-28",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ page_size: 100 }),
+    });
+
+    if (dbRes.ok) {
+      const dbData = await dbRes.json();
+      for (const page of dbData.results || []) {
+        let pageTitle = "";
+        let checkboxPropName = "";
+
+        for (const [propName, propVal] of Object.entries(page.properties || {}) as [string, any][]) {
+          if (propVal.type === "title") {
+            pageTitle = (propVal.title || []).map((t: any) => t.plain_text).join("");
+          } else if (propVal.type === "checkbox" && !propVal.checkbox) {
+            checkboxPropName = propName;
+          } else if (propVal.type === "status" && propVal.status?.name !== "Done" && propVal.status?.name !== "Completed") {
+            checkboxPropName = propName;
+          }
+        }
+
+        if (pageTitle && checkboxPropName) {
+          const normPageTitle = normalize(pageTitle);
+          const isMatched = completedTitles.some((solvedTitle) => {
+            const normSolved = normalize(solvedTitle);
+            return (
+              (normPageTitle.length > 3 && normSolved.includes(normPageTitle)) ||
+              (normSolved.length > 3 && normPageTitle.includes(normSolved))
+            );
+          });
+
+          if (isMatched) {
+            const propType = (page.properties[checkboxPropName] as any).type;
+            const updateBody: any = { properties: {} };
+            if (propType === "checkbox") {
+              updateBody.properties[checkboxPropName] = { checkbox: true };
+            } else if (propType === "status") {
+              updateBody.properties[checkboxPropName] = { status: { name: "Done" } };
+            }
+
+            const patchRes = await notionFetch(`/v1/pages/${page.id}`, {
+              method: "PATCH",
+              headers: {
+                Authorization: `Bearer ${cleanToken}`,
+                "Notion-Version": "2022-06-28",
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(updateBody),
+            });
+
+            if (patchRes.ok) {
+              updatedItems.push(pageTitle);
+            }
+          }
+        }
+      }
+
+      if (updatedItems.length > 0) {
+        return { updatedCount: updatedItems.length, updatedItems };
+      }
+    }
+  } catch (e) {
+    console.warn("Database query warning for Notion, trying page to_do block fallback:", e);
+  }
+
+  // Try 2: Fetch Page Blocks (to_do blocks)
+  try {
+    const blocksRes = await notionFetch(`/v1/blocks/${cleanTargetId}/children?page_size=100`, {
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+        "Notion-Version": "2022-06-28",
+      },
+    });
+
+    if (blocksRes.ok) {
+      const blocksData = await blocksRes.json();
+      for (const block of blocksData.results || []) {
+        if (block.type === "to_do" && !block.to_do?.checked) {
+          const blockText = (block.to_do?.rich_text || []).map((t: any) => t.plain_text).join("");
+          if (blockText) {
+            const normBlockText = normalize(blockText);
+            const isMatched = completedTitles.some((solvedTitle) => {
+              const normSolved = normalize(solvedTitle);
+              return (
+                (normBlockText.length > 3 && normSolved.includes(normBlockText)) ||
+                (normSolved.length > 3 && normBlockText.includes(normSolved))
+              );
+            });
+
+            if (isMatched) {
+              const patchBlockRes = await notionFetch(`/v1/blocks/${block.id}`, {
+                method: "PATCH",
+                headers: {
+                  Authorization: `Bearer ${cleanToken}`,
+                  "Notion-Version": "2022-06-28",
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                  to_do: { checked: true },
+                }),
+              });
+
+              if (patchBlockRes.ok) {
+                updatedItems.push(blockText);
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Page blocks sync error for Notion:", err);
+  }
+
+  return { updatedCount: updatedItems.length, updatedItems };
+}
+
+

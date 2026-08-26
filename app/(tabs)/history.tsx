@@ -141,7 +141,7 @@ function HistoryScreen() {
   // Tasks completed on selected date (Local Timezone Safe)
   const completedOnSelectedDate = useMemo(() => {
     return (tasks || []).filter((t) => {
-      if (!t || t.status !== "done") return false;
+      if (!t || t.status !== "done" || t.isDeleted) return false;
       const targetDate = t.completedAt || t.updatedAt;
       return targetDate ? getLocalDateStr(targetDate) === selectedDateStr : false;
     });
@@ -151,7 +151,7 @@ function HistoryScreen() {
   const activeOrFailedOnSelectedDate = useMemo(() => {
     const isToday = selectedDayInfo?.isToday ?? false;
     return (tasks || []).filter((t) => {
-      if (!t || t.status === "done") return false;
+      if (!t || t.status === "done" || t.isDeleted) return false;
       const createdDate = t.createdAt ? getLocalDateStr(t.createdAt) : "";
       const dueDate = t.dueAt ? getLocalDateStr(t.dueAt) : "";
 

@@ -15,7 +15,11 @@ export function getNextOccurrence(
   rule: RecurrenceRule,
   fromDate: Date = new Date()
 ): Date {
-  const next = new Date(fromDate);
+  const now = new Date();
+  // Ensure base date is at least today if fromDate is in the past
+  const validFrom = fromDate && !isNaN(fromDate.getTime()) ? fromDate : now;
+  const base = validFrom.getTime() < now.getTime() ? now : validFrom;
+  const next = new Date(base);
 
   switch (rule) {
     case "daily":

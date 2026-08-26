@@ -20,5 +20,9 @@ allprojects {
   }
 }
 
+ext {
+  ndkVersion = "28.2.13676358"
+}
+
 apply plugin: "expo-root-project"
 apply plugin: "com.facebook.react.rootproject"

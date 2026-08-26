@@ -24,9 +24,15 @@ import { colors, type Lane } from "../../theme/tokens";
 import StreakGrid from "../../components/task/StreakGrid";
 import * as WebBrowser from "expo-web-browser";
 import * as Linking from "expo-linking";
-import { isAuthValidFor30Days } from "../../lib/integrations";
+import {
+  isAuthValidFor30Days,
+  fetchNotionTargets,
+  extractCleanNotionToken,
+  extractCleanNotionTargetId,
+  type NotionTargetItem,
+} from "../../lib/integrations";
 import { sanitizeForCloud } from "../../lib/localData";
-import { LeetCodeLogo, GitHubLogo, GoogleFitLogo } from "../../components/ui/BrandLogos";
+import { LeetCodeLogo, GitHubLogo, GoogleFitLogo, NotionLogo } from "../../components/ui/BrandLogos";
 import { useRouter } from "expo-router";
 import { EmailAuthProvider, linkWithCredential, signOut, onAuthStateChanged, type User } from "firebase/auth";
 
@@ -53,23 +59,36 @@ export default function ProfileScreen() {
     googleFitToken,
     googleFitAuthenticated,
     googleFitAuthenticatedAt,
+    notionToken,
+    notionTargetId,
+    notionAuthenticated,
+    notionAuthenticatedAt,
+    notionStats,
     setConfig,
     verifyLeetCodeBio,
     authenticateGitHub,
     authenticateGoogleFit,
+    authenticateNotion,
+    setNotionTargetId,
     disconnectLeetCode,
     disconnectGitHub,
     disconnectGoogleFit,
+    disconnectNotion,
     lastSyncTime,
   } = useIntegrationStore();
 
   const [lcInput, setLcInput] = useState(leetcodeUsername);
   const [ghTokenInput, setGhTokenInput] = useState(githubToken);
+  const [notionTokenInput, setNotionTokenInput] = useState(notionToken);
+  const [notionTargetInput, setNotionTargetInput] = useState(notionTargetId);
   const [isVerifyingLc, setIsVerifyingLc] = useState(false);
   const [isAuthGh, setIsAuthGh] = useState(false);
   const [isAuthGf, setIsAuthGf] = useState(false);
+  const [isAuthNotion, setIsAuthNotion] = useState(false);
+  const [notionTargetsList, setNotionTargetsList] = useState<NotionTargetItem[]>([]);
+  const [isFetchingTargets, setIsFetchingTargets] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [expandedCard, setExpandedCard] = useState<"leetcode" | "github" | "googlefit" | null>(null);
+  const [expandedCard, setExpandedCard] = useState<"leetcode" | "github" | "googlefit" | "notion" | null>(null);
 
   const [nameInput, setNameInput] = useState(userName);
   const [focusInput, setFocusInput] = useState(userFocus);
@@ -265,6 +284,68 @@ export default function ProfileScreen() {
     }
   };
 
+  const handleAuthNotion = async () => {
+    const rawTokenInput = notionTokenInput.trim();
+    const rawTargetInput = notionTargetInput.trim();
+
+    // Auto-extract clean token (ntn_... or secret_...) and target ID (32 hex characters) if full URL was pasted
+    const cleanToken = extractCleanNotionToken(rawTokenInput || rawTargetInput);
+    const cleanTarget = extractCleanNotionTargetId(rawTargetInput || rawTokenInput);
+
+    if (!cleanToken) {
+      setStatusMsg("Please enter your Notion Integration Token (starts with ntn_ or secret_).");
+      return;
+    }
+    if (!cleanTarget) {
+      setStatusMsg("Please enter or select a Notion Database/Page ID.");
+      return;
+    }
+
+    // Reflect cleaned values in form
+    setNotionTokenInput(cleanToken);
+    setNotionTargetInput(cleanTarget);
+
+    setIsAuthNotion(true);
+    setStatusMsg(null);
+
+    try {
+      const res = await authenticateNotion(cleanToken, cleanTarget);
+      if (res.valid) {
+        await useIntegrationStore.getState().syncNow();
+        setStatusMsg(`✅ Connected Notion Workspace (${res.workspaceName || res.botName})!`);
+      } else {
+        setStatusMsg(res.error || "Failed to authenticate Notion Integration Token.");
+      }
+    } catch (e: any) {
+      setStatusMsg(e.message || "Error connecting to Notion API.");
+    } finally {
+      setIsAuthNotion(false);
+    }
+  };
+
+  const handleFetchNotionTargetsList = async () => {
+    const tokenToUse = notionTokenInput.trim() || notionToken.trim();
+    if (!tokenToUse) {
+      setStatusMsg("Please enter a Notion API Token first to search databases.");
+      return;
+    }
+
+    setIsFetchingTargets(true);
+    try {
+      const results = await fetchNotionTargets(tokenToUse);
+      setNotionTargetsList(results);
+      if (results.length === 0) {
+        setStatusMsg("No shared databases/pages found. Ensure your Notion integration has access!");
+      } else {
+        setStatusMsg(`Found ${results.length} accessible Notion database(s)/page(s).`);
+      }
+    } catch (e) {
+      setStatusMsg("Failed to search Notion workspace.");
+    } finally {
+      setIsFetchingTargets(false);
+    }
+  };
+
   const statCards = [
     {
       value: totalCompleted.toString(),
@@ -292,6 +373,7 @@ export default function ProfileScreen() {
   const lcAuthStatus = isAuthValidFor30Days(leetcodeVerifiedAt);
   const ghAuthStatus = isAuthValidFor30Days(githubAuthenticatedAt);
   const gfAuthStatus = isAuthValidFor30Days(googleFitAuthenticatedAt);
+  const notionAuthStatus = isAuthValidFor30Days(notionAuthenticatedAt);
 
   return (
     <SafeAreaView className="flex-1 bg-slate-50" edges={["top"]}>
@@ -1076,6 +1158,227 @@ export default function ProfileScreen() {
                             Connect Device Fit Sensor
                           </Text>
                         </>
+                      )}
+                    </Pressable>
+                  </>
+                )}
+              </View>
+            )}
+          </View>
+
+          {/* 4. Notion Card (Official Notion SVG Logo) */}
+          <View className="mt-3 overflow-hidden rounded-2xl border border-slate-200/90 bg-slate-50/50">
+            <Pressable
+              onPress={() => setExpandedCard(expandedCard === "notion" ? null : "notion")}
+              className="flex-row items-center justify-between p-3.5"
+            >
+              <View className="flex-row items-center gap-3 flex-1 pr-2">
+                <View className="h-10 w-10 items-center justify-center rounded-xl bg-white border border-slate-200/80 shadow-sm">
+                  <NotionLogo size={22} />
+                </View>
+
+                <View className="flex-1">
+                  <Text
+                    className="text-sm font-bold text-slate-900"
+                    style={{ fontFamily: "Inter_600SemiBold" }}
+                  >
+                    Notion Workspace Sync
+                  </Text>
+                  <Text
+                    className="text-[11px] text-slate-500"
+                    style={{ fontFamily: "Inter_400Regular" }}
+                    numberOfLines={1}
+                  >
+                    {notionAuthenticated && notionAuthStatus.isValid
+                      ? `Auto-checking Notion questions & tasks`
+                      : "Connect Notion Database or Page"}
+                  </Text>
+                </View>
+              </View>
+
+              {/* Status Badge & Disconnect */}
+              <View className="flex-row items-center gap-2">
+                {notionAuthenticated && notionAuthStatus.isValid && (
+                  <Pressable
+                    onPress={async () => {
+                      await disconnectNotion();
+                      setNotionTokenInput("");
+                      setNotionTargetInput("");
+                      setStatusMsg("Disconnected Notion integration.");
+                    }}
+                    className="flex-row items-center gap-1 rounded-xl border border-red-200 bg-red-50 px-2.5 py-1 active:bg-red-100"
+                  >
+                    <Ionicons name="power-outline" size={13} color="#DC2626" />
+                    <Text
+                      className="text-[11px] font-semibold text-red-600"
+                      style={{ fontFamily: "Inter_600SemiBold" }}
+                    >
+                      Disconnect
+                    </Text>
+                  </Pressable>
+                )}
+
+                <View
+                  className={`rounded-full px-2.5 py-1 border ${
+                    notionAuthenticated && notionAuthStatus.isValid
+                      ? "bg-emerald-50 border-emerald-200/80"
+                      : "bg-slate-100 border-slate-200"
+                  }`}
+                >
+                  <Text
+                    className={`text-[10px] font-bold ${
+                      notionAuthenticated && notionAuthStatus.isValid ? "text-emerald-700" : "text-slate-600"
+                    }`}
+                    style={{ fontFamily: "Inter_600SemiBold" }}
+                  >
+                    {notionAuthenticated && notionAuthStatus.isValid ? "Active" : "Not Connected"}
+                  </Text>
+                </View>
+
+                <Ionicons
+                  name={expandedCard === "notion" ? "chevron-up" : "chevron-down"}
+                  size={16}
+                  color="#94A3B8"
+                />
+              </View>
+            </Pressable>
+
+            {/* Expandable Form Panel */}
+            {expandedCard === "notion" && (
+              <View className="border-t border-slate-200/80 bg-white p-3.5">
+                {notionAuthenticated && notionAuthStatus.isValid ? (
+                  <View className="py-2">
+                    <View className="flex-row items-center gap-2 rounded-xl bg-emerald-50 border border-emerald-200/80 px-4 py-2.5 mb-3">
+                      <Ionicons name="checkmark-circle" size={18} color="#059669" />
+                      <View className="flex-1">
+                        <Text
+                          className="text-xs font-bold text-emerald-800"
+                          style={{ fontFamily: "Inter_600SemiBold" }}
+                        >
+                          Notion Connected · Checklist Auto-Sync Active
+                        </Text>
+                        <Text className="text-[10px] text-emerald-700 font-mono mt-0.5" style={{ fontFamily: "JetBrainsMono_400Regular" }}>
+                          Target ID: {notionTargetId}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <Text className="mb-1 text-[11px] font-semibold text-slate-600" style={{ fontFamily: "Inter_600SemiBold" }}>
+                      Target Notion Page/Database ID
+                    </Text>
+                    <View className="flex-row gap-2 mb-2">
+                      <TextInput
+                        className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 font-medium"
+                        style={{ fontFamily: "Inter_500Medium" }}
+                        placeholder="Database or Page ID..."
+                        value={notionTargetInput}
+                        onChangeText={setNotionTargetInput}
+                        autoCapitalize="none"
+                      />
+                      <Pressable
+                        onPress={async () => {
+                          await setNotionTargetId(notionTargetInput);
+                          setStatusMsg("Updated Notion Target ID!");
+                        }}
+                        className="rounded-xl bg-slate-900 px-3 py-2 items-center justify-center"
+                      >
+                        <Text className="text-xs font-bold text-white" style={{ fontFamily: "Inter_600SemiBold" }}>
+                          Update
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : (
+                  <>
+                    <Text
+                      className="mb-1.5 text-[11px] font-semibold text-slate-600"
+                      style={{ fontFamily: "Inter_600SemiBold" }}
+                    >
+                      1. Notion Integration Token (secret_...)
+                    </Text>
+                    <TextInput
+                      className="mb-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 font-medium"
+                      style={{ fontFamily: "Inter_500Medium" }}
+                      placeholder="secret_xxxxxxxxxxxxxxxxxxxxxxxxxx"
+                      placeholderTextColor="#94A3B8"
+                      value={notionTokenInput}
+                      onChangeText={setNotionTokenInput}
+                      secureTextEntry
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+
+                    <Text
+                      className="mb-1.5 text-[11px] font-semibold text-slate-600"
+                      style={{ fontFamily: "Inter_600SemiBold" }}
+                    >
+                      2. Target Notion Database or Page ID
+                    </Text>
+                    <TextInput
+                      className="mb-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 font-medium"
+                      style={{ fontFamily: "Inter_500Medium" }}
+                      placeholder="e.g. 32-character ID from Notion URL"
+                      placeholderTextColor="#94A3B8"
+                      value={notionTargetInput}
+                      onChangeText={setNotionTargetInput}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+
+                    <Pressable
+                      onPress={handleFetchNotionTargetsList}
+                      disabled={isFetchingTargets || (!notionTokenInput.trim() && !notionToken.trim())}
+                      className="mb-3 flex-row items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 active:bg-indigo-100"
+                    >
+                      {isFetchingTargets ? (
+                        <ActivityIndicator color="#4F46E5" size="small" />
+                      ) : (
+                        <>
+                          <Ionicons name="search-outline" size={14} color="#4F46E5" />
+                          <Text
+                            className="text-xs font-bold text-indigo-700"
+                            style={{ fontFamily: "Inter_600SemiBold" }}
+                          >
+                            Search Shared Notion Databases/Pages
+                          </Text>
+                        </>
+                      )}
+                    </Pressable>
+
+                    {notionTargetsList.length > 0 && (
+                      <View className="mb-3 rounded-xl border border-slate-200 bg-slate-50 p-2.5 gap-1.5">
+                        <Text className="text-[11px] font-bold text-slate-700 mb-1" style={{ fontFamily: "Inter_600SemiBold" }}>
+                          Select Target from Workspace:
+                        </Text>
+                        {notionTargetsList.map((target) => (
+                          <Pressable
+                            key={target.id}
+                            onPress={() => setNotionTargetInput(target.id.replace(/-/g, ""))}
+                            className="flex-row items-center justify-between p-2 rounded-lg bg-white border border-slate-200/80 active:bg-indigo-50"
+                          >
+                            <Text className="text-xs font-semibold text-slate-800 flex-1 pr-2" style={{ fontFamily: "Inter_600SemiBold" }}>
+                              {target.title}
+                            </Text>
+                            <Ionicons name="arrow-forward-circle" size={16} color="#4F46E5" />
+                          </Pressable>
+                        ))}
+                      </View>
+                    )}
+
+                    <Pressable
+                      onPress={handleAuthNotion}
+                      disabled={isAuthNotion || !notionTokenInput.trim() || !notionTargetInput.trim()}
+                      className="flex-row items-center justify-center gap-2 rounded-xl bg-slate-900 px-3.5 py-2.5 active:bg-slate-800 shadow-sm"
+                    >
+                      {isAuthNotion ? (
+                        <ActivityIndicator color="#FFFFFF" size="small" />
+                      ) : (
+                        <Text
+                          className="text-xs font-bold text-white"
+                          style={{ fontFamily: "Inter_600SemiBold" }}
+                        >
+                          Connect & Activate Notion Sync
+                        </Text>
                       )}
                     </Pressable>
                   </>

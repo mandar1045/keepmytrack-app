@@ -38,6 +38,25 @@ if (!gotTheLock) {
   });
 
   app.whenReady().then(async () => {
+    const { session } = require('electron');
+
+    // Allow cross-origin API integration requests inside Electron Desktop app
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      if (
+        details.url.includes('api.notion.com') ||
+        details.url.includes('leetcode.com') ||
+        details.url.includes('api.github.com')
+      ) {
+        const responseHeaders = { ...details.responseHeaders };
+        responseHeaders['access-control-allow-origin'] = ['*'];
+        responseHeaders['access-control-allow-headers'] = ['*'];
+        responseHeaders['access-control-allow-methods'] = ['GET, POST, PATCH, PUT, DELETE, OPTIONS'];
+        callback({ responseHeaders });
+        return;
+      }
+      callback({ responseHeaders: details.responseHeaders });
+    });
+
     if (!isDev) {
       await startStaticServer();
     }
@@ -260,6 +279,41 @@ function createSystemTray() {
 
 // IPC Handlers
 ipcMain.handle('app:version', () => app.getVersion());
+
+ipcMain.handle('notion:api', async (event, { url, method = 'GET', headers = {}, body }) => {
+  try {
+    const fullUrl = url.startsWith('http') ? url : `https://api.notion.com${url}`;
+    const cleanHeaders = {};
+    if (headers) {
+      for (const [k, v] of Object.entries(headers)) {
+        if (typeof v === 'string') cleanHeaders[k] = v;
+      }
+    }
+
+    const fetchOptions = {
+      method,
+      headers: cleanHeaders,
+    };
+    if (body) {
+      fetchOptions.body = typeof body === 'string' ? body : JSON.stringify(body);
+    }
+
+    const response = await fetch(fullUrl, fetchOptions);
+    const contentType = response.headers.get('content-type') || '';
+    let data = {};
+    if (contentType.includes('application/json')) {
+      data = await response.json();
+    } else {
+      const text = await response.text();
+      data = { message: text };
+    }
+
+    return { ok: response.ok, status: response.status, data };
+  } catch (err) {
+    console.error('[Electron Notion API Error]:', err);
+    return { ok: false, status: 500, error: err.message || 'Network error in Electron main process' };
+  }
+});
 
 ipcMain.on('app:notify', (event, { title, body }) => {
   if (Notification.isSupported()) {

@@ -22,20 +22,114 @@ const sortTasks = (tasks: Task[]) =>
       return (isNaN(timeB) ? 0 : timeB) - (isNaN(timeA) ? 0 : timeA);
     });
 
-const mergeTasks = (local: Task[] = [], cloud: Task[] = []) => {
-  const safeLocal = Array.isArray(local) ? local.filter((t) => t && Boolean(t.id)) : [];
-  const safeCloud = Array.isArray(cloud) ? cloud.filter((t) => t && Boolean(t.id)) : [];
+const mergeTasks = (local: Task[] = [], cloud: Task[] = [], removedIds: Set<string> = new Set()) => {
+  const safeLocal = Array.isArray(local)
+    ? local.filter((t) => t && Boolean(t.id) && !t.isDeleted && !removedIds.has(t.id))
+    : [];
+  const safeCloud = Array.isArray(cloud)
+    ? cloud.filter((t) => t && Boolean(t.id) && !t.isDeleted && !removedIds.has(t.id))
+    : [];
 
-  const tasksMap = new Map(safeLocal.map((task) => [task.id, task]));
+  const tasksMap = new Map<string, Task>();
+
   safeCloud.forEach((task) => {
-    const saved = tasksMap.get(task.id);
-    const cloudTime = task.updatedAt ? new Date(task.updatedAt).getTime() : 0;
-    const savedTime = saved?.updatedAt ? new Date(saved.updatedAt).getTime() : 0;
-    if (!saved || cloudTime >= savedTime) {
-      tasksMap.set(task.id, task);
+    tasksMap.set(task.id, task);
+  });
+
+  safeLocal.forEach((task) => {
+    if (removedIds.has(task.id)) return;
+
+    if (!tasksMap.has(task.id)) {
+      // If cloud has documents, only keep local tasks created offline in the last 60 seconds (un-synced)
+      if (safeCloud.length > 0) {
+        const createdAtTime = task.createdAt ? new Date(task.createdAt).getTime() : 0;
+        const isNewOfflineTask = Date.now() - createdAtTime < 60000;
+        if (isNewOfflineTask) {
+          tasksMap.set(task.id, task);
+        }
+      } else {
+        // Offline mode with no cloud data: keep local tasks
+        tasksMap.set(task.id, task);
+      }
+    } else {
+      const cloudTask = tasksMap.get(task.id)!;
+      const cloudTime = cloudTask.updatedAt ? new Date(cloudTask.updatedAt).getTime() : 0;
+      const localTime = task.updatedAt ? new Date(task.updatedAt).getTime() : 0;
+      if (localTime > cloudTime) {
+        tasksMap.set(task.id, task);
+      }
     }
   });
+
   return sortTasks([...tasksMap.values()]);
+};
+
+export const deduplicateTasks = (rawTasks: Task[]): { cleanTasks: Task[]; deletedIds: string[] } => {
+  const tasks = Array.isArray(rawTasks) ? rawTasks.filter((t) => t && t.id && !t.isDeleted) : [];
+  const deletedIds: string[] = [];
+  const cleanTasks: Task[] = [];
+
+  const completedGroups = new Map<string, Task[]>();
+  const activeRecurringGroups = new Map<string, Task[]>();
+
+  for (const task of tasks) {
+    const cleanTitle = (task.title || "").trim().toLowerCase();
+    const laneKey = task.lane || "none";
+
+    if (task.status === "done") {
+      const compDateStr = (task.completedAt || task.updatedAt || task.createdAt || "").slice(0, 10);
+      const groupKey = `${cleanTitle}___${laneKey}___${compDateStr}`;
+      if (!completedGroups.has(groupKey)) {
+        completedGroups.set(groupKey, []);
+      }
+      completedGroups.get(groupKey)!.push(task);
+    } else if (task.status === "todo" || task.status === "in_progress") {
+      if (task.recurrenceRule) {
+        const groupKey = `${cleanTitle}___${laneKey}___${task.recurrenceRule}`;
+        if (!activeRecurringGroups.has(groupKey)) {
+          activeRecurringGroups.set(groupKey, []);
+        }
+        activeRecurringGroups.get(groupKey)!.push(task);
+      } else {
+        cleanTasks.push(task);
+      }
+    } else {
+      cleanTasks.push(task);
+    }
+  }
+
+  // Handle completed groups: if multiple completed on the exact same date with same title & lane
+  for (const [_, group] of completedGroups) {
+    if (group.length === 1) {
+      cleanTasks.push(group[0]);
+    } else {
+      // Keep the first completed one, discard runaway duplicates
+      cleanTasks.push(group[0]);
+      for (let i = 1; i < group.length; i++) {
+        deletedIds.push(group[i].id);
+      }
+    }
+  }
+
+  // Handle active recurring groups: if multiple active recurring tasks exist with same title & recurrence rule
+  for (const [_, group] of activeRecurringGroups) {
+    if (group.length === 1) {
+      cleanTasks.push(group[0]);
+    } else {
+      // Sort to keep the one with nearest valid due date / earliest created
+      group.sort((a, b) => {
+        const dueA = a.dueAt ? new Date(a.dueAt).getTime() : 0;
+        const dueB = b.dueAt ? new Date(b.dueAt).getTime() : 0;
+        return dueA - dueB;
+      });
+      cleanTasks.push(group[0]);
+      for (let i = 1; i < group.length; i++) {
+        deletedIds.push(group[i].id);
+      }
+    }
+  }
+
+  return { cleanTasks: sortTasks(cleanTasks), deletedIds };
 };
 
 function notifyDesktopSticky() {
@@ -49,6 +143,7 @@ interface TaskState {
   isLoading: boolean;
 
   hydrate: () => Promise<void>;
+  cleanupDuplicateTasks: () => Promise<void>;
   addTask: (
     title: string,
     opts?: {
@@ -110,12 +205,15 @@ export const useTaskStore = create<TaskState>((set, get) => ({
 
     try {
       const user = auth.currentUser;
-      if (!user) return;
+      if (!user) {
+        await get().cleanupDuplicateTasks();
+        return;
+      }
       const tasksRef = collection(db, 'users', user.uid, 'tasks');
       
-      // Upload all local tasks to Firestore
+      // Upload local tasks to Firestore
       localTasks.forEach((task) => {
-        if (task && task.id) {
+        if (task && task.id && !task.isDeleted) {
           syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', task.id), sanitizeForCloud(task), { merge: true }), "sync task to cloud");
         }
       });
@@ -130,18 +228,16 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       });
 
       if (cloudSnapshot && 'docs' in cloudSnapshot) {
-        const cloudTasks = cloudSnapshot.docs.map((d) => d.data() as Task);
+        const cloudTasks = cloudSnapshot.docs
+          .map((d) => d.data() as Task)
+          .filter((t) => t && !t.isDeleted);
+
         const tasks = mergeTasks(get().tasks, cloudTasks);
         set({ tasks });
         await writeLocal(TASKS_KEY, tasks);
-
-        // Upload any merged tasks back to Firestore
-        tasks.forEach((task) => {
-          if (task && task.id) {
-            syncToCloud(setDoc(doc(db, 'users', user.uid, 'tasks', task.id), sanitizeForCloud(task), { merge: true }), "sync merged task");
-          }
-        });
       }
+
+      await get().cleanupDuplicateTasks();
 
       // Setup real-time cloud listener
       if (taskUnsubscribe) {
@@ -150,10 +246,33 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       }
 
       taskUnsubscribe = onSnapshot(tasksRef, async (snapshot) => {
-        const cloudTasks = snapshot.docs.map((d) => d.data() as Task);
-        const tasks = mergeTasks(get().tasks, cloudTasks);
-        set({ tasks, isLoading: false });
-        await writeLocal(TASKS_KEY, tasks);
+        const removedIds = new Set<string>();
+
+        snapshot.docChanges().forEach((change) => {
+          if (change.type === "removed") {
+            removedIds.add(change.doc.id);
+          }
+        });
+
+        const cloudTasks = snapshot.docs
+          .map((d) => d.data() as Task)
+          .filter((t) => t && !t.isDeleted);
+
+        const tasks = mergeTasks(get().tasks, cloudTasks, removedIds);
+        const { cleanTasks, deletedIds } = deduplicateTasks(tasks);
+        set({ tasks: cleanTasks, isLoading: false });
+        await writeLocal(TASKS_KEY, cleanTasks);
+        notifyDesktopSticky();
+
+        if (deletedIds.length > 0 && user) {
+          deletedIds.forEach((id) => {
+            syncToCloud(
+              setDoc(doc(db, 'users', user.uid, 'tasks', id), { isDeleted: true, updatedAt: new Date().toISOString() }, { merge: true }),
+              "cleanup duplicate task"
+            );
+            syncToCloud(deleteDoc(doc(db, 'users', user.uid, 'tasks', id)), "delete duplicate task doc");
+          });
+        }
       }, (err) => {
         console.warn("Real-time task sync warning:", err);
       });
@@ -161,6 +280,28 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       console.error("Failed to hydrate tasks from Firestore:", e);
       set({ isLoading: false });
     }
+  },
+
+  cleanupDuplicateTasks: async () => {
+    const { cleanTasks, deletedIds } = deduplicateTasks(get().tasks);
+    if (deletedIds.length === 0) return;
+
+    const user = auth.currentUser;
+    const now = new Date().toISOString();
+
+    if (user) {
+      deletedIds.forEach((id) => {
+        syncToCloud(
+          setDoc(doc(db, 'users', user.uid, 'tasks', id), { isDeleted: true, updatedAt: now }, { merge: true }),
+          "duplicate task soft delete"
+        );
+        syncToCloud(deleteDoc(doc(db, 'users', user.uid, 'tasks', id)), "duplicate task delete");
+      });
+    }
+
+    set({ tasks: cleanTasks });
+    await writeLocal(TASKS_KEY, cleanTasks);
+    notifyDesktopSticky();
   },
 
   addTask: async (title, opts = {}) => {
@@ -382,8 +523,15 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   deleteTask: async (id) => {
+    const now = new Date().toISOString();
     const user = auth.currentUser;
     if (user) {
+      // 1. Mark isDeleted in Firestore so real-time onSnapshot listeners on all active devices immediately remove it
+      syncToCloud(
+        setDoc(doc(db, 'users', user.uid, 'tasks', id), { isDeleted: true, updatedAt: now }, { merge: true }),
+        "task soft delete"
+      );
+      // 2. Remove document from Firestore
       syncToCloud(deleteDoc(doc(db, 'users', user.uid, 'tasks', id)), "task delete");
     }
     
